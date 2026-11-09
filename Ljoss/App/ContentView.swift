@@ -132,6 +132,10 @@ struct ContentView: View {
                     )
                 }
             }
+            #if os(macOS)
+            // Which build this is, with no rig open as well as with one (`BuildInfo`).
+            .navigationSubtitle(BuildInfo.label)
+            #endif
             .settingsToolbarItem(isOpen: false,
                                  tuner: (isOn: showingTuner,
                                          isEnabled: engine.tuner.isSupported,
