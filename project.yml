@@ -33,6 +33,10 @@ targets:
     postBuildScripts:
       - name: Stamp the commit
         basedOnDependencyAnalysis: false
+        # The plist as an input is what orders this after Xcode writes it: a phase with no inputs
+        # may run first, and the plist written after it drops the stamp.
+        inputFiles:
+          - $(TARGET_BUILD_DIR)/$(INFOPLIST_PATH)
         script: |
           commit=$(git -C "$SRCROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)
           if [ "$commit" != unknown ] && [ -n "$(git -C "$SRCROOT" status --porcelain 2>/dev/null)" ]; then
