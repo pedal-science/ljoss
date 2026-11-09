@@ -83,18 +83,23 @@ struct PedalSidebar: View {
                 if fleet.sessions.isEmpty && fleet.newPedals.isEmpty {
                     Text("None yet").foregroundStyle(.secondary)
                 }
+                // Rows, not the section's footer: a macOS sidebar list draws no footer at all, and
+                // these two were missing from the window until they moved here.
+                Toggle(fleet.hiddenCount > 0 && !fleet.showDisconnected
+                       ? "Show disconnected (\(fleet.hiddenCount))" : "Show disconnected",
+                       isOn: $fleet.showDisconnected)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .selectionDisabled()
+                Button {
+                    adding = AddPedalRequest()
+                } label: {
+                    Label("Add Pedal…", systemImage: "plus")
+                }
+                .buttonStyle(.borderless)
+                .selectionDisabled()
             } header: {
                 Text("Pedals")
-            } footer: {
-                VStack(alignment: .leading, spacing: 8) {
-                    Toggle(fleet.hiddenCount > 0 && !fleet.showDisconnected
-                           ? "Show disconnected (\(fleet.hiddenCount))" : "Show disconnected",
-                           isOn: $fleet.showDisconnected)
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                    Button("Add Pedal…") { adding = AddPedalRequest() }
-                }
-                .padding(.top, 4)
             }
 
             if let pedal = fleet.selected, pedal.link.isOnline {

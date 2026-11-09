@@ -323,9 +323,15 @@ struct EngineStatus: Decodable, Sendable, Hashable {
     /// Absent from an engine that does not report it, and an older engine is not a broken one.
     var cost: EngineCost?
 
+    /// What the engine is heading for. A client compares the audible generation with this, not with
+    /// `generation`: after a warm switch vip reports document `generation` 2 against `target_generation`
+    /// and `audible_generation` 1 with nothing in flight (2026-11-09), and the old comparison said
+    /// "crossfading in" for good.
+    var targetGeneration: Int?
+
     var isAdopted: Bool {
-        guard let generation, let audibleGeneration else { return false }
-        return generation == audibleGeneration && transitionActive != true
+        guard let audibleGeneration, let target = targetGeneration ?? generation else { return false }
+        return audibleGeneration >= target && transitionActive != true
     }
 
     /// The block's `asset_missing` issue, if its model or IR isn't in the device's

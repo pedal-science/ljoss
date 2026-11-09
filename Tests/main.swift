@@ -86,6 +86,7 @@ testDecoderReadsTheDefaultRig()
 testDecoderSaysWhatItCannotShow()
 testTemplateTransformsBothWays()
 testChangesAreSaidAsRigpaSaysThem()
+testAdoptionFollowsTheTargetGeneration()
 print("")
 if failures == 0 {
     print("PASS")

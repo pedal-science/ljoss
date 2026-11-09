@@ -178,3 +178,14 @@ func testSubscribeEncoding() throws {
     check(json.contains("\"method\":\"engine.subscribe\"") && json.contains("\"min_interval_ms\":50")
           && json.contains("\"echo\":false"), "events: the subscription as the engine reads it")
 }
+
+func testAdoptionFollowsTheTargetGeneration() {
+    func status(_ json: String) -> EngineStatus? {
+        try? EngineCoding.decoder.decode(EngineStatus.self, from: Data(json.utf8))
+    }
+    // What vip reported after a warm switch: the document's generation ahead, nothing in flight.
+    let warm = status(#"{"generation": 2, "audible_generation": 1, "target_generation": 1, "transition_active": false}"#)
+    check(warm?.isAdopted == true, "adoption: after a warm switch, audible has reached the target")
+    let fading = status(#"{"generation": 2, "audible_generation": 1, "target_generation": 2, "transition_active": true}"#)
+    check(fading?.isAdopted == false, "adoption: a fade towards a newer target is not adopted")
+}

@@ -34,8 +34,26 @@ makes (`dea2259` plus the O6 working tree, so the window says `-dirty`; the comm
   files are O7 and O8.
 - The tuner button isn't offered in the pedal window. Today it mounts its node by re-sending ljoss's
   own document, which a viewer must not do. It comes back with editing.
-- Only vip was on the network, so "Show disconnected" and several pedals were not exercised live.
-  The registry's matching rules are in the tests.
+- Only vip was on the network, so several pedals at once were not exercised live. The registry's
+  matching rules are in the tests.
+
+## Pressing through the window
+
+Driven through accessibility (`osascript`, System Events, `AXPress`), with no Computer Use grant, and
+pictured with `screencapture -l <window id>`:
+
+- Settings opened on the Pedal page: vip's name, address and ports, id, engine, token field, audio and
+  cost ([pedal-settings.png](pedal-settings.png)).
+- **Found and fixed:** the sidebar had no "Show disconnected" switch and no "Add Pedal…" button. A macOS
+  sidebar list draws no section footer, and that is where they were. They are rows now, and Add Pedal…
+  opens its sheet, prefilled with `vip.local` ([add-pedal.png](add-pedal.png)). Setting the sheet's
+  fields through accessibility doesn't reach SwiftUI's bindings, so a wrong token wasn't tried there.
+  `PedalFleet.add` is what moved vip's token, so the path itself has run.
+- **Found and fixed:** after a warm switch the toolbar said "Crossfading into the new rig" forever. vip
+  reports document `generation` 2 against `target_generation` and `audible_generation` 1, with no
+  transition and its one chain at 1. ljoss compared the audible generation with `generation`; it now
+  compares it with `target_generation`. The engine's document-level `generation` disagreeing with its
+  chain's after a warm switch is namchain's, and is not fixed here.
 
 The three presses (two here, one in an earlier attempt) moved vip from "Test", which isn't in its
 library, to Bob and then Standard. It is left playing Standard.
