@@ -257,6 +257,11 @@ final class EngineSession {
         reconnect?.cancel(); reconnect = nil
         close()
         connection = .connecting
+        // A new connection may be to an engine that restarted, whose `seq` began again at 1. The
+        // number from before would make every structural edit stale (`if_seq` conflict) until
+        // ljoss itself restarted, since `knownSeq` only moves forward within a connection. The
+        // read below takes the engine's current number.
+        knownSeq = nil
 
         let client = EngineClient(host: settings.host, port: settings.port, token: settings.token,
                                   clientName: clientName)
