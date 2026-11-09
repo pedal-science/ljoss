@@ -71,6 +71,9 @@ final class PedalSession: Identifiable {
     /// fleet can install them while this pedal is the one being edited.
     @ObservationIgnored var onBlocks: (() -> Void)?
 
+    /// Told when pedald answers, each time it connects.
+    @ObservationIgnored var onOnline: (() -> Void)?
+
     /// The engine's schema, for the palette.
     @ObservationIgnored private(set) var schema: [SchemaNode] = []
 
@@ -155,7 +158,10 @@ final class PedalSession: Identifiable {
                 adopt(info)
                 attempts = 0
                 link = .online
-                Task { await refreshAll() }
+                Task {
+                    await refreshAll()
+                    onOnline?()
+                }
                 if !engine.connection.isOnline, engine.connection != .connecting {
                     Task { await engine.connect() }
                 }
@@ -362,6 +368,87 @@ final class PedalSession: Identifiable {
     }
 
     func dismissNotice() { notice = nil }
+
+    // MARK: - Files and migration (O8)
+
+    /// The pedal's files, for comparing: models and IRs, with their hashes.
+    var files: [ComparedFile] {
+        models.map { ComparedFile(kind: .model, relative: $0.relative ?? $0.id, sha256: $0.sha256, size: $0.size) }
+            + irs.map { ComparedFile(kind: .ir, relative: $0.relative ?? $0.id, sha256: $0.sha256, size: $0.size) }
+    }
+
+    /// Read the pedal's file listings again.
+    func reloadFiles() async { await refreshFiles() }
+
+    /// Send a file to the pedal at `relative`, or, when that path or its id is taken there, at the same
+    /// path renamed after this computer (`(Rik's Mac)`, then `(Rik's Mac 2)`). Answers the id pedald gave it.
+    func upload(_ kind: AssetKind, from file: URL, to relative: String, computerName: String) async throws -> String {
+        var destination = relative
+        var tried = FileComparison.names(of: relative)
+        for _ in 0..<6 {
+            do {
+                let stored = try await client.upload(kind, to: destination, from: file)
+                return stored?["id"]?.string ?? FileComparison.stem(destination)
+            } catch PedalError.status(let code, _) where code == 412 || code == 409 {
+                destination = FileComparison.free(relative, after: computerName, taken: tried)
+                tried.formUnion(FileComparison.names(of: destination))
+            }
+        }
+        throw PedalError.status(412, "every name tried for '\(relative)' was taken")
+    }
+
+    /// Fetch one of the pedal's files into `folder`, at `relative` under it, keeping its sub-folders.
+    func download(_ kind: AssetKind, _ relative: String, into folder: URL, as name: String) async throws {
+        try await client.download(kind, relative, to: folder.appending(path: name, directoryHint: .notDirectory))
+    }
+
+    struct Migration: Sendable {
+        var name: String
+        var leftOut: [String] = []
+        var uploaded: [String] = []
+        var error: String?
+    }
+
+    /// Copy one of ljoss's old rigs to this pedal (D17, O8): what it can't play left out and said, its
+    /// files found by content or uploaded, created with `POST /library/rigs {name, document}`. Not played.
+    func migrate(_ rig: Rig, local: [AssetEntry], fileURL: (AssetEntry) -> URL?, computerName: String) async -> Migration {
+        await refreshFiles()
+        let plan = RigMigration.plan(rig, local: local, pedal: [.model: models, .ir: irs])
+        var result = Migration(name: freeName(rig.name), leftOut: plan.leftOut)
+        var ids: [String: String] = [:]
+        for need in plan.needs {
+            if let id = need.pedalID {
+                ids[need.id] = id
+                continue
+            }
+            guard let local = need.local, let url = fileURL(local) else {
+                result.error = "ljoss can't find its own copy of ‘\(need.reference)’"
+                return result
+            }
+            do {
+                ids[need.id] = try await upload(need.kind, from: url, to: local.relative, computerName: computerName)
+                result.uploaded.append(local.relative)
+            } catch {
+                result.error = "Couldn't send ‘\(local.relative)’: \((error as? PedalError)?.message ?? error.localizedDescription)"
+                return result
+            }
+        }
+        var ready = RigMigration.rewrite(plan.rig, ids: ids)
+        ready.name = result.name
+        let encoded = DocumentEncoder.encode(ready)
+        guard let document = encoded.document else {
+            result.error = encoded.refusals.map(\.text).joined(separator: "; ")
+            return result
+        }
+        do {
+            try await client.send("POST", "/library/rigs", body: .object([
+                "name": .string(result.name), "document": document.json,
+            ]))
+        } catch {
+            result.error = (error as? PedalError)?.message ?? error.localizedDescription
+        }
+        return result
+    }
 
     private func command(_ method: String, _ path: String, _ body: [String: JSONValue]?, doing what: String) async {
         do {

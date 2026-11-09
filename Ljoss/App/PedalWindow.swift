@@ -30,6 +30,14 @@ struct PedalWindow: View {
         .sheet(item: $adding) { request in
             AddPedalSheet(request: request)
         }
+        .sheet(item: Binding(get: { fleet.request }, set: { fleet.request = $0 })) { request in
+            if let pedal = fleet.sessions[request.pedal] {
+                switch request {
+                case .compareFiles: CompareFilesSheet(pedal: pedal)
+                case .copyRigs: CopyRigsSheet(pedal: pedal)
+                }
+            }
+        }
     }
 
     // MARK: - Pedals

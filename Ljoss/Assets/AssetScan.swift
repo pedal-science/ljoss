@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// One folder, resolved to somewhere the filesystem can read.
@@ -141,7 +142,10 @@ enum AssetScan {
                 let id = "\(root.id.uuidString)/\(relative)"
                 foundIDs.insert(id)
 
-                if let cached = previousByID[id], cached.size == size, cached.modified == modified {
+                // Carried over unread while nothing about the file has changed; an entry from before
+                // files were hashed is read once more, for its hash.
+                if let cached = previousByID[id], cached.size == size, cached.modified == modified,
+                   cached.sha256 != nil {
                     outcome.entries.append(cached)
                     continue
                 }
@@ -168,6 +172,24 @@ enum AssetScan {
     /// Read what a file says about itself, and guess the rest.
     private static func describe(url: URL, relative: String, rootID: UUID,
                                  size: Int, modified: Date, addedAt: Date) -> AssetEntry {
+        var entry = read(url: url, relative: relative, rootID: rootID, size: size, modified: modified, addedAt: addedAt)
+        entry.sha256 = sha256(of: url)
+        return entry
+    }
+
+    /// The file's content as a hex SHA-256, read in 1 MiB pieces so a large capture isn't held whole.
+    static func sha256(of url: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while let chunk = try? handle.read(upToCount: 1 << 20), !chunk.isEmpty {
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func read(url: URL, relative: String, rootID: UUID,
+                             size: Int, modified: Date, addedAt: Date) -> AssetEntry {
         let stem = stem(of: relative)
         let directories = directoryComponents(of: relative)
 

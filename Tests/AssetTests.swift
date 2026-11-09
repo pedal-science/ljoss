@@ -168,8 +168,17 @@ func testAssetScanning() {
     check(!first.entries.contains { $0.relative.hasSuffix(".txt") || $0.relative.hasPrefix(".") },
           "other files and hidden names are not models")
 
+    let deluxe = root.appending(path: "tweed/deluxe.nam")
+    let expected = AssetScan.sha256(of: deluxe)
+    check(first.entries.first { $0.relative == "tweed/deluxe.nam" }?.sha256 == expected && expected?.count == 64,
+          "a file read is hashed (D17, O8)")
     let second = AssetScan.run(roots: [scanRoot], previous: first.entries, now: Date())
     check(second.stats.parsed == 0, "a second scan of an unchanged folder reads no file at all")
+    check(second.entries.allSatisfy { $0.sha256 != nil }, "…and keeps every hash it had")
+    let unhashed = first.entries.map { entry -> AssetEntry in var e = entry; e.sha256 = nil; return e }
+    let upgraded = AssetScan.run(roots: [scanRoot], previous: unhashed, now: Date())
+    check(upgraded.stats.parsed == 4 && upgraded.entries.allSatisfy { $0.sha256 != nil },
+          "an entry from before hashes is read once more, for its hash")
     check(second.stats.added == 0 && second.stats.updated == 0 && second.stats.removed == 0,
           "…and reports nothing changed")
     let wasAdded = first.entries.first { $0.relative == "tweed/deluxe.nam" }?.addedAt

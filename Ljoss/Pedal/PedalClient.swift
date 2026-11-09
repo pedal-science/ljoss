@@ -84,6 +84,62 @@ struct PedalClient: Sendable {
         return data.isEmpty ? nil : JSONValue.parse(data)
     }
 
+    // MARK: - Files (O8)
+
+    /// For a model or IR being sent or fetched: a capture is megabytes, over WiFi.
+    private static let fileSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 120
+        configuration.waitsForConnectivity = false
+        return URLSession(configuration: configuration)
+    }()
+
+    /// `/library/models/<path>` or `/library/irs/<path>`, each segment percent-encoded.
+    static func filePath(_ kind: AssetKind, _ relative: String) -> String {
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove("/")
+        let segments = relative.split(separator: "/").map { String($0).addingPercentEncoding(withAllowedCharacters: allowed) ?? String($0) }
+        return "/library/\(kind == .model ? "models" : "irs")/" + segments.joined(separator: "/")
+    }
+
+    /// Put a file on the pedal at `relative`, never replacing one (`If-None-Match: *`): an existing path
+    /// is 412 and an id another file has is 409, and the caller renames. Answers what pedald stored.
+    func upload(_ kind: AssetKind, to relative: String, from file: URL) async throws -> JSONValue? {
+        var request = try request(Self.filePath(kind, relative), method: "PUT")
+        request.setValue("*", forHTTPHeaderField: "If-None-Match")
+        request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await Self.fileSession.upload(for: request, fromFile: file)
+        } catch {
+            throw PedalError.transport(error.localizedDescription)
+        }
+        guard let http = response as? HTTPURLResponse else { throw PedalError.transport("not HTTP") }
+        if http.statusCode == 401 { throw PedalError.unauthorized }
+        guard (200..<300).contains(http.statusCode) else {
+            let said = JSONValue.parse(data)?["error"]?.string
+            throw PedalError.status(http.statusCode, said ?? "")
+        }
+        return JSONValue.parse(data)
+    }
+
+    /// Fetch one of the pedal's files to `destination`, which must not exist yet.
+    func download(_ kind: AssetKind, _ relative: String, to destination: URL) async throws {
+        let request = try request(Self.filePath(kind, relative))
+        let (temporary, response): (URL, URLResponse)
+        do {
+            (temporary, response) = try await Self.fileSession.download(for: request)
+        } catch {
+            throw PedalError.transport(error.localizedDescription)
+        }
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            throw PedalError.status((response as? HTTPURLResponse)?.statusCode ?? 0, "")
+        }
+        try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.moveItem(at: temporary, to: destination)
+    }
+
     /// A path with a rig's name in it, the name percent-encoded as one segment.
     static func rigPath(_ name: String, _ suffix: String = "") -> String {
         var allowed = CharacterSet.urlPathAllowed

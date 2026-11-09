@@ -185,6 +185,15 @@ final class AssetLibrary {
         rescan()
     }
 
+    /// Where an entry's file is on disk now, for sending it to a pedal (O8).
+    func fileURL(for entry: AssetEntry) -> URL? {
+        guard let root = roots.first(where: { $0.id == entry.rootID }) else { return nil }
+        return resolve(root).appending(path: entry.relative, directoryHint: .notDirectory)
+    }
+
+    /// Each configured folder as it is now: where a pedal's files are fetched to (O8).
+    var folders: [URL] { roots.map(resolve) }
+
     /// The folder as it is now.
     ///
     /// The bookmark is what makes a folder survive a relaunch; the stored path is the

@@ -31,6 +31,21 @@ final class PedalFleet {
         didSet { UserDefaults.standard.set(showDisconnected, forKey: Self.showDisconnectedKey) }
     }
 
+    /// A sheet the window should show for a pedal (O8).
+    enum Request: Identifiable, Hashable {
+        case compareFiles(String)
+        case copyRigs(String)
+        var id: Self { self }
+        var pedal: String {
+            switch self { case .compareFiles(let id), .copyRigs(let id): id }
+        }
+    }
+
+    var request: Request?
+
+    /// Pedals whose files have been compared once: the first meeting brings the comparison up by itself.
+    private static let comparedKey = "pedals.compared"
+
     /// What the window binds to when no pedal is selected: never connected, so every view that reads
     /// an engine sees an offline one.
     let offlineEngine = EngineSession(settings: EngineSettings(), clientName: PedalClient.clientName)
@@ -88,12 +103,22 @@ final class PedalFleet {
     private func open(_ record: KnownPedal, token: String) {
         let session = PedalSession(record: record, token: token)
         session.onInfo = { [weak self] info in self?.remember(info, host: session.record.host) }
+        session.onOnline = { [weak self] in self?.met(record.id) }
         session.onBlocks = { [weak self, weak session] in
             guard let self, let session, session.id == self.selectedID else { return }
             self.installBlocks()
         }
         sessions[record.id] = session
         session.start()
+    }
+
+    /// The first time ljoss meets a pedal, its files are compared (D17, O8). Once per pedal id.
+    private func met(_ id: String) {
+        var compared = Set(UserDefaults.standard.stringArray(forKey: Self.comparedKey) ?? [])
+        guard !compared.contains(id), request == nil else { return }
+        compared.insert(id)
+        UserDefaults.standard.set(Array(compared), forKey: Self.comparedKey)
+        request = .compareFiles(id)
     }
 
     /// The selected pedal's blocks become the palette's, the inspector's and the encoder's (`ActiveBlocks`).

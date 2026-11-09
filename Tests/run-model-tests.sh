@@ -37,6 +37,8 @@ sources=(
   "$root"/Ljoss/Pedal/PedalProtocol.swift
   "$root"/Ljoss/Pedal/KnownPedals.swift
   "$root"/Ljoss/Pedal/PedalClient.swift
+  "$root"/Ljoss/Pedal/FileComparison.swift
+  "$root"/Ljoss/Pedal/RigMigration.swift
   "$root"/Ljoss/Views/LevelMeters.swift
   "$root"/Ljoss/App/SavePanel.swift
   "$root"/Ljoss/App/ExportController.swift
@@ -61,6 +63,7 @@ sources=(
   "$root"/Tests/TunerTests.swift
   "$root"/Tests/PedalTests.swift
   "$root"/Tests/DecoderTests.swift
+  "$root"/Tests/FileTests.swift
   "$root"/Tests/main.swift
 )
 

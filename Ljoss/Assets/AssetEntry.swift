@@ -75,6 +75,10 @@ struct AssetEntry: Codable, Hashable, Sendable, Identifiable {
     var modified: Date
     /// When this app first saw the file. Preserved across rescans and edits.
     var addedAt: Date
+    /// The file's content, as a hex SHA-256: worked out when the scan reads the file, and carried
+    /// over with the rest while its size and date don't change. What a pedal's file is compared by
+    /// (D17, O8: identical content anywhere counts as present). Nil until it has been read.
+    var sha256: String? = nil
 
     /// Identity is *where the file sits in the library*, not where the filesystem
     /// happens to mount it: a container path that changes between launches would

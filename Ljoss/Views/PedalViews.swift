@@ -65,6 +65,12 @@ struct PedalSidebar: View {
             Section {
                 ForEach(fleet.listed) { pedal in
                     PedalRow(pedal: pedal).tag(Optional(pedal.id))
+                        .contextMenu {
+                            Button("Compare Files…") { fleet.request = .compareFiles(pedal.id) }
+                                .disabled(!pedal.link.isOnline)
+                            Button("Copy ljoss's Rigs to This Pedal…") { fleet.request = .copyRigs(pedal.id) }
+                                .disabled(!pedal.link.isOnline)
+                        }
                 }
                 ForEach(fleet.newPedals) { found in
                     Button {

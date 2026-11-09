@@ -89,6 +89,8 @@ testChangesAreSaidAsRigpaSaysThem()
 testAdoptionFollowsTheTargetGeneration()
 testEncodingFromTheTemplatesRoundTrips()
 testEncodingRigpasNodesRoundTrips()
+testFileComparison()
+testRigMigration()
 print("")
 if failures == 0 {
     print("PASS")

@@ -59,6 +59,14 @@ struct HardwareSettingsView: View {
                 Text(pedal.id).font(.caption.monospaced()).textSelection(.enabled)
             }
             HStack(spacing: 10) {
+                Button("Compare Files…") { fleet?.request = .compareFiles(pedal.id) }
+                    .disabled(!pedal.link.isOnline)
+                Button("Copy ljoss's Rigs…") { fleet?.request = .copyRigs(pedal.id) }
+                    .disabled(!pedal.link.isOnline)
+                Spacer()
+            }
+            .frame(minHeight: Metrics.minTouchTarget)
+            HStack(spacing: 10) {
                 Button("Reconnect") { pedal.update() }
                 Spacer()
                 Button("Forget This Pedal…", role: .destructive) { confirmingForget = true }

@@ -68,6 +68,9 @@ final class AssetEntryRecord {
     var size: Int
     var modified: Date
     var addedAt: Date
+    /// Optional, so a store an older build wrote opens with it empty (SwiftData's lightweight
+    /// migration) and the next scan fills it.
+    var sha256: String?
 
     init(_ entry: AssetEntry) {
         id = entry.id
@@ -84,6 +87,7 @@ final class AssetEntryRecord {
         size = entry.size
         modified = entry.modified
         addedAt = entry.addedAt
+        sha256 = entry.sha256
     }
 
     var value: AssetEntry {
@@ -91,7 +95,7 @@ final class AssetEntryRecord {
                    kind: AssetKind(rawValue: kindRaw) ?? .model,
                    name: name, make: make, model: model, architecture: architecture,
                    sampleRate: sampleRate, channels: channels, frames: frames,
-                   size: size, modified: modified, addedAt: addedAt)
+                   size: size, modified: modified, addedAt: addedAt, sha256: sha256)
     }
 
     /// Take everything but the identity from `entry`.
@@ -107,6 +111,7 @@ final class AssetEntryRecord {
         size = entry.size
         modified = entry.modified
         addedAt = entry.addedAt
+        sha256 = entry.sha256
     }
 }
 
