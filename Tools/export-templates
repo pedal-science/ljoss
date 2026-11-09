@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Write the playable blocks as data, for the pedal to serve:
+#
+#   Tools/export-templates [<file>]     (default: pedal.project's pedald/templates.json)
+#
+# Same idea as Tests/run-model-tests.sh: none of these sources needs SwiftUI, so this needs nothing
+# from Xcode beyond a toolchain. See Tools/ExportTemplates.swift.
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+target="${1:-$root/../pedal.project/devices/common/rootfs/usr/local/lib/pedald/templates.json}"
+out="$(mktemp -d)"
+trap 'rm -rf "$out"' EXIT
+
+sources=(
+  "$root"/Ljoss/Model/*.swift
+  "$root"/Ljoss/Catalogue/Catalogue.swift
+  "$root"/Ljoss/Catalogue/CatalogueData.swift
+  "$root"/Ljoss/Engine/EngineDocument.swift
+  "$root"/Ljoss/Engine/BlockMapping.swift
+  "$root"/Tools/ExportTemplates.swift
+)
+
+swiftc -swift-version 6 -parse-as-library -o "$out/export-templates" "${sources[@]}"
+"$out/export-templates" "$target"
