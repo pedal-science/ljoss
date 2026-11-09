@@ -34,10 +34,15 @@ final class RigEditor {
     @ObservationIgnored private weak var library: RigLibrary?
     @ObservationIgnored private weak var engine: EngineSession?
 
-    init(rig: Rig, library: RigLibrary?, engine: EngineSession? = nil) {
+    /// A rig shown, not edited: what a pedal is playing (D17, O6). Nothing can be picked up, and
+    /// with no library and no engine an assignment to `rig` goes nowhere but the screen.
+    let isReadOnly: Bool
+
+    init(rig: Rig, library: RigLibrary?, engine: EngineSession? = nil, isReadOnly: Bool = false) {
         self.rig = rig
         self.library = library
         self.engine = engine
+        self.isReadOnly = isReadOnly
     }
 
     /// Called when the editor appears, not from `init`: SwiftUI runs `RigEditorView.init`,
@@ -96,6 +101,7 @@ final class RigEditor {
         grabOffset: CGSize,
         ghostSize: CGSize = CGSize(width: Metrics.nodeWidth, height: Metrics.nodeHeight)
     ) {
+        guard !isReadOnly else { return }
         withAnimation(Anim.lift) {
             drag.begin(payload, pointerGlobal: pointerGlobal, grabOffset: grabOffset, ghostSize: ghostSize)
         }

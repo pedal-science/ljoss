@@ -114,7 +114,7 @@ enum DocumentEncoder {
             // nothing and an open one has to say so (namchain docs/tuner.md, "The switch").
             nodes.append(EngineNode(id: id, type: tunerNodeType, element: tunerElement,
                                     params: tunerMute ? [:] : [tunerMuteParam: .number(0)],
-                                    meta: ["ephemeral": tunerMarker]))
+                                    meta: ["ephemeral": .string(tunerMarker)]))
             connections.append(EngineConnection(from: "in", fromPort: 0, to: id))
             here = Port(node: id, index: 0)
         }

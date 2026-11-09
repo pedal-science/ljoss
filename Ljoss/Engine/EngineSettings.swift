@@ -82,7 +82,7 @@ enum EngineSettingsStore {
 
     // MARK: Keychain
 
-    private struct KeychainError: Error, CustomStringConvertible {
+    struct KeychainError: Error, CustomStringConvertible {
         var status: OSStatus
         var description: String {
             SecCopyErrorMessageString(status, nil) as String? ?? "OSStatus \(status)"
@@ -95,8 +95,10 @@ enum EngineSettingsStore {
          kSecAttrAccount as String: account]
     }
 
-    private static func readToken() throws -> String {
-        var item = query()
+    private static func readToken() throws -> String { try readToken(account: "token") }
+
+    static func readToken(account: String) throws -> String {
+        var item = query(account)
         item[kSecReturnData as String] = true
         item[kSecMatchLimit as String] = kSecMatchLimitOne
 
@@ -109,9 +111,11 @@ enum EngineSettingsStore {
         return String(decoding: data, as: UTF8.self)
     }
 
-    private static func writeToken(_ token: String) throws {
+    private static func writeToken(_ token: String) throws { try writeToken(token, account: "token") }
+
+    static func writeToken(_ token: String, account: String) throws {
         guard !token.isEmpty else {
-            let status = SecItemDelete(query() as CFDictionary)
+            let status = SecItemDelete(query(account) as CFDictionary)
             guard status == errSecSuccess || status == errSecItemNotFound else {
                 throw KeychainError(status: status)
             }
@@ -119,18 +123,54 @@ enum EngineSettingsStore {
         }
 
         let data = Data(token.utf8)
-        let update = SecItemUpdate(query() as CFDictionary,
+        let update = SecItemUpdate(query(account) as CFDictionary,
                                    [kSecValueData as String: data] as CFDictionary)
         if update == errSecSuccess { return }
         guard update == errSecItemNotFound else { throw KeychainError(status: update) }
 
-        var item = query()
+        var item = query(account)
         item[kSecValueData as String] = data
         // The device is on the LAN and the app may reconnect on launch, so the token
         // has to be readable without the screen being unlocked first.
         item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
         let add = SecItemAdd(item as CFDictionary, nil)
         guard add == errSecSuccess else { throw KeychainError(status: add) }
+    }
+}
+
+// MARK: - One token per pedal
+
+/// Each pedal's token, in the keychain under the same service as the old single device's, with the
+/// pedal's id as the account (D17, O6). The old entry (account `token`) is the device ljoss used to
+/// have one of: `PedalFleet` moves it to the first pedal that answers at the old host, then removes it.
+enum PedalTokens {
+    static func token(for pedal: String) -> String? {
+        let token = try? EngineSettingsStore.readToken(account: pedal)
+        return token.flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    /// The keychain's complaint, if it had one.
+    @discardableResult
+    static func setToken(_ token: String?, for pedal: String) -> String? {
+        do {
+            try EngineSettingsStore.writeToken(token ?? "", account: pedal)
+            return nil
+        } catch {
+            return "The token could not be saved to the keychain (\(error))."
+        }
+    }
+
+    /// The single device's token and host from before pedals, if there are any left to move.
+    static func legacy() -> (host: String, token: String)? {
+        let old = EngineSettingsStore.load()
+        guard !old.host.isEmpty, !old.token.isEmpty else { return nil }
+        return (old.host, old.token)
+    }
+
+    /// The legacy token has found its pedal: forget it, and the old host with it.
+    static func retireLegacy() {
+        try? EngineSettingsStore.writeToken("", account: "token")
+        UserDefaults.standard.removeObject(forKey: "engine.host")
     }
 }
 

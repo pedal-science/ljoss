@@ -24,8 +24,19 @@ targets:
           # An entitlements file is read by the code signer, not copied into the bundle: the glob
           # would otherwise add it to the resources phase and ship it.
           - "Ljoss.entitlements"
+          # Read by the build as the Info.plist the generated keys are merged into, not shipped.
+          - "Info.plist"
       - path: Ljoss/Resources/AppIcon.icon
         type: file
+    # What the generated keys below can't say: an array. NWBrowser finds nothing on a service type
+    # the app hasn't declared, and the system then never asks for the local network permission either
+    # (PedalDiscovery, D17 O6). XcodeGen writes this file; it is committed so the project builds the
+    # same from a fresh clone.
+    info:
+      path: Ljoss/Info.plist
+      properties:
+        NSBonjourServices:
+          - _pedal._tcp
     # The commit the app was built from, into the built Info.plist as `LjossCommit`, read by
     # `BuildInfo` and shown in the window and the About panel. A post-build phase runs after the
     # plist is generated and before Xcode signs the app, and it runs on every build (no

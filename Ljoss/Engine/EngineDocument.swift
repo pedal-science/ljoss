@@ -78,7 +78,11 @@ struct EngineNode: Hashable, Sendable {
     /// `rig.get`, and never reads it. Used for one thing today — marking the node a
     /// client mounted around its own view (`"ephemeral": "tuner"`), so the service that
     /// saves a resume record knows to leave it out (namchain docs/tuner.md).
-    var meta: [String: String] = [:]
+    ///
+    /// Any JSON value, not only strings: rigpa writes numbers and booleans here, and `meta.template`
+    /// and `meta.slot` say which block template a node came from (pedal.project docs/pedal-service.md,
+    /// "The catalogue").
+    var meta: [String: JSONValue] = [:]
 }
 
 /// A key whose name is only known at runtime, for the inline parameters.

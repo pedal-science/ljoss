@@ -73,7 +73,19 @@ enum Catalogue {
         ComponentSpec(id, "Unknown Block", id, .utility, SourceKind.allCases.map { $0 }, "questionmark.square.dashed", [])
     }
 
-    static func resolve(_ id: String) -> ComponentSpec { index[id] ?? placeholder(for: id) }
+    static func resolve(_ id: String) -> ComponentSpec {
+        if let spec = index[id] { return spec }
+        if id.hasPrefix(DocumentDecoder.enginePrefix) { return engineBlock(id) }
+        return placeholder(for: id)
+    }
+
+    /// A block on the pedal that no template describes: shown by its engine node types
+    /// (`DocumentDecoder`), with no knobs of its own, because nothing says what a 0–10 knob on it would mean.
+    static func engineBlock(_ id: String) -> ComponentSpec {
+        let types = id.dropFirst(DocumentDecoder.enginePrefix.count).replacingOccurrences(of: "+", with: " + ")
+        return ComponentSpec(id, DocumentDecoder.engineName(id), types, DocumentDecoder.engineCategory(id),
+                             SourceKind.allCases.map { $0 }, "cpu", [])
+    }
 
     static func components(for source: SourceKind, category: ComponentCategory? = nil) -> [ComponentSpec] {
         allComponents.filter { spec in

@@ -65,6 +65,15 @@ struct HelloRequest: EngineRequest {
     /// Required on TCP, and checked **before** the version, so a peer without it
     /// learns nothing else about the daemon.
     var token: String?
+    /// Who this is: the engine puts the name in the `origin` of every event this connection
+    /// causes, so other apps can say "Ljoss: Cab · Level" (D17). An app that doesn't name itself
+    /// is shown and never saved.
+    var client: ClientName?
+
+    struct ClientName: Encodable, Sendable {
+        var name: String
+        var version: String?
+    }
 }
 
 /// A method that takes nothing but its name — `engine.status`, `engine.schema`,
@@ -171,6 +180,8 @@ struct EngineHello: Decodable, Sendable, Hashable {
     var features: [String]?
     var transport: String?
     var authenticated: Bool?
+    /// This connection's number, which every event's `origin` uses.
+    var connection: Int?
 
     func has(_ feature: String) -> Bool { features?.contains(feature) ?? false }
 }
@@ -480,7 +491,7 @@ struct EngineNodeState: Decodable, Sendable, Hashable {
 /// *whole* reply -- `EngineClient` turns that into `.malformed` -- the moment a rig also held an
 /// `nc.eq.flow` node, whose answer has arrays and objects in it. This is the smallest type that can
 /// carry any node's vocabulary and be read by key.
-enum JSONValue: Decodable, Sendable, Hashable {
+enum JSONValue: Codable, Sendable, Hashable {
     case number(Double)
     case string(String)
     case bool(Bool)
@@ -504,6 +515,42 @@ enum JSONValue: Decodable, Sendable, Hashable {
             self = .object(try container.decode([String: JSONValue].self))
         }
     }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .number(let value): try container.encode(value)
+        case .string(let value): try container.encode(value)
+        case .bool(let value): try container.encode(value)
+        case .array(let value): try container.encode(value)
+        case .object(let value): try container.encode(value)
+        case .null: try container.encodeNil()
+        }
+    }
+
+    /// Bytes read as JSON, with **no** key strategy: a document's keys are engine parameter names
+    /// (`gain_db`) and must arrive exactly as written, which `EngineCoding.decoder`'s snake-case
+    /// conversion would not leave them.
+    static func parse(_ data: Data) -> JSONValue? { try? JSONDecoder().decode(JSONValue.self, from: data) }
+
+    /// The value as bytes, keys sorted so two encodings of one value are the same bytes.
+    func data() -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return (try? encoder.encode(self)) ?? Data("null".utf8)
+    }
+
+    var array: [JSONValue]? {
+        if case .array(let value) = self { return value }
+        return nil
+    }
+
+    var object: [String: JSONValue]? {
+        if case .object(let value) = self { return value }
+        return nil
+    }
+
+    var int: Int? { double.map { Int($0) } }
 
     /// A member of an object value, or nil for anything else -- what a reader of one field uses.
     subscript(key: String) -> JSONValue? {

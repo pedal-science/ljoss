@@ -2,6 +2,10 @@
 # Talk to a real namchaind with this app's own client. See Tools/CheckDevice.swift.
 #
 # usage: check-device.sh [HOST [PORT [TOKEN-FILE [RIG [tuner]]]]]
+#        check-device.sh HOST PORT TOKEN-FILE watch [SECONDS]
+#
+# `watch` changes nothing: it subscribes as ljoss does (D17, O6), reads and decodes what the pedal is
+# playing, and prints the events that arrive. Use it on a pedal someone is playing.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -26,6 +30,11 @@ sources=(
   "$root"/Ljoss/Engine/TunerReading.swift
   "$root"/Ljoss/Engine/EngineFraming.swift
   "$root"/Ljoss/Engine/EngineClient.swift
+  "$root"/Ljoss/Engine/EngineEvents.swift
+  "$root"/Ljoss/Engine/DocumentDecoder.swift
+  "$root"/Ljoss/Pedal/SSEParser.swift
+  "$root"/Ljoss/Pedal/PedalProtocol.swift
+  "$root"/Ljoss/Pedal/PedalClient.swift
   "$root"/Tools/TestRigs.swift
   "$root"/Tools/CheckDevice.swift
 )

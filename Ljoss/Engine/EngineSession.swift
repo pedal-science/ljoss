@@ -89,6 +89,32 @@ final class EngineSession {
 
     var settings: EngineSettings
 
+    // MARK: Following the pedal (D17)
+
+    /// What the session hears from the engine, for whoever shows the pedal (`PedalSession`).
+    enum News {
+        /// The running document as `rig.get` read it: on connecting, and after a `resync`.
+        case rig(JSONValue, seq: Int?)
+        case event(EngineEvent)
+    }
+
+    /// Told every `News`, in order, on the main actor.
+    @ObservationIgnored var listener: ((News) -> Void)?
+
+    /// The name this app gives the engine, which it puts in the `origin` of every change this
+    /// connection makes. Nil sends none.
+    @ObservationIgnored let clientName: String?
+
+    /// Which events to subscribe to: everything while the pedal is on screen, rig and state only
+    /// when it isn't (`setSubscription`).
+    @ObservationIgnored private(set) var subscription: [String] = ["rig", "params", "state", "assets"]
+
+    /// True for the one caller that still owns a document and sends it on connecting: the video's
+    /// scripted run (`DemoMode`). A pedal's own rig is read, never overwritten (D17).
+    @ObservationIgnored var ownsDocument = false
+
+    @ObservationIgnored private var eventReader: Task<Void, Never>?
+
     // MARK: Private
 
     // Plumbing, not state any view shows, so not observed. `rigDidChange` reads and writes
@@ -164,8 +190,9 @@ final class EngineSession {
     /// In the background nothing is polled, and nothing is retried either.
     @ObservationIgnored private var paused = false
 
-    init(settings: EngineSettings = EngineSettingsStore.load()) {
+    init(settings: EngineSettings = EngineSettingsStore.load(), clientName: String? = nil) {
         self.settings = settings
+        self.clientName = clientName
     }
 
     // MARK: - Connecting
@@ -185,8 +212,10 @@ final class EngineSession {
         close()
         connection = .connecting
 
-        let client = EngineClient(host: settings.host, port: settings.port, token: settings.token)
+        let client = EngineClient(host: settings.host, port: settings.port, token: settings.token,
+                                  clientName: clientName)
         self.client = client
+        listen(to: client)
 
         do {
             hello = try await client.connect()
@@ -219,9 +248,16 @@ final class EngineSession {
             // The panel may still be open from before the drop: `close` stops the poller, and
             // nothing else would start it again.
             if tunerVisible { tuner.setWatching(true) }
-            // Reconcile: the device is running whatever it was left with, and this
-            // app owns the document, so the document wins.
-            if let latest { await apply(latest) }
+            // Follow the pedal: subscribe, then read what it is playing. The subscription goes
+            // first so nothing that changes between the two is missed; a change the read already
+            // includes arrives again as an event and changes nothing.
+            if hello?.has("events") == true {
+                _ = try? await client.call(subscribeRequest, expecting: EmptyResponse.self)
+            }
+            await readRig(using: client)
+            // Only a caller that owns its document sends it (the scripted demo). Nothing else
+            // overwrites what the pedal is playing (D17: "my document wins" is gone).
+            if ownsDocument, let latest { await apply(latest) }
         } catch {
             // A refusal, such as a wrong token or a protocol the device does not speak,
             // will not change by itself. Anything else is the network or the device, and
@@ -239,8 +275,46 @@ final class EngineSession {
         connection = .offline
     }
 
+    // MARK: - Events
+
+    private var subscribeRequest: SubscribeRequest {
+        SubscribeRequest(events: subscription, minIntervalMs: 50, echo: false, documents: true)
+    }
+
+    /// Change what the engine sends: a pedal on screen wants every value as it moves, one in the
+    /// list only what it is playing and how it is. Sent at once when connected, and on every connect.
+    func setSubscription(_ events: [String]) async {
+        guard events != subscription else { return }
+        subscription = events
+        guard connection.isOnline, let client, hello?.has("events") == true else { return }
+        _ = try? await client.call(subscribeRequest, expecting: EmptyResponse.self)
+    }
+
+    /// Read the running document and say so. Also what a `resync` asks for.
+    private func readRig(using client: EngineClient) async {
+        guard let reply = try? await client.callRaw(PlainRequest("rig.get")),
+              self.client === client, let document = reply["document"] else { return }
+        listener?(.rig(document, seq: reply["seq"]?.int))
+    }
+
+    /// One task per client, reading its events in the order they came.
+    private func listen(to client: EngineClient) {
+        eventReader?.cancel()
+        eventReader = Task { [weak self] in
+            for await event in client.events {
+                guard let self, self.client === client else { return }
+                if event == .resync {
+                    await self.readRig(using: client)
+                } else {
+                    self.listener?(.event(event))
+                }
+            }
+        }
+    }
+
     /// Let go of the connection and everything that belonged to it.
     private func close() {
+        eventReader?.cancel(); eventReader = nil
         levels.stop()
         tuner.stop()
         poller?.cancel(); poller = nil
@@ -734,6 +808,8 @@ final class EngineSession {
     /// why it is an optional rather than a false.
     func canPlay(_ componentID: String) -> Bool? {
         guard connection.isOnline else { return nil }
+        // A block read from the pedal's own document is one it is playing.
+        if componentID.hasPrefix(DocumentDecoder.enginePrefix) { return true }
         return BlockMappings.isMapped(componentID)
     }
 

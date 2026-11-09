@@ -18,21 +18,21 @@ enum SettingsArea: String, CaseIterable, Identifiable, Hashable {
 
     var title: String {
         switch self {
-        case .hardware: "Hardware"
+        case .hardware: "Pedal"
         case .models: "Models & IRs"
         }
     }
 
     var symbol: String {
         switch self {
-        case .hardware: "cable.connector"
+        case .hardware: "hifispeaker"
         case .models: "waveform"
         }
     }
 
     var subtitle: String {
         switch self {
-        case .hardware: "The device this app plays through"
+        case .hardware: "The pedal on screen"
         case .models: "The folders your captures are kept in"
         }
     }

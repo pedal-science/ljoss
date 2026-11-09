@@ -17,6 +17,72 @@ enum CheckDevice {
         FileHandle.standardOutput.write(Data((text + "\n").utf8))
     }
 
+    /// Follow the pedal without changing it: the subscription ljoss makes, the document it reads, and
+    /// the events that arrive. The engine sends `engine.state` straight after a subscription, so a
+    /// subscription that works shows at least that one event without anyone touching the pedal.
+    static func watch(host: String, port: UInt16, token: String, seconds: Double) async -> Never {
+        let client = EngineClient(host: host, port: port, token: token, clientName: "ljoss-check")
+        do {
+            let hello = try await client.connect()
+            say("hello      protocol \(hello.protocol ?? -1), connection \(hello.connection ?? -1), "
+                + "events \(hello.has("events") ? "yes" : "NO")")
+            guard hello.has("events") else { say("FAILED: this engine has no events"); exit(1) }
+
+            let reader = Task { () -> [EngineEvent] in
+                var seen: [EngineEvent] = []
+                for await event in client.events {
+                    seen.append(event)
+                    switch event {
+                    case .replaced(let seq, let why, let name, _, let origin):
+                        say("event      rig.replaced seq \(seq ?? -1), \(why ?? "?"), \(name ?? "?"), by \(origin.client ?? "?")")
+                    case .patched(let seq, _, let ops, _, let origin):
+                        say("event      rig.patched seq \(seq ?? -1), \(ops.count) op(s), by \(origin.client ?? "?")")
+                    case .params(let values):
+                        say("event      rig.params \(values.map { "\($0.param)=\($0.value.double ?? 0) by \($0.origin.client ?? "?")" })")
+                    case .state(let frame):
+                        say("event      engine.state \(frame["state"]?.string ?? "?"), health \(frame["health"]?.string ?? "?")")
+                    default:
+                        say("event      \(event)")
+                    }
+                }
+                return seen
+            }
+
+            _ = try await client.call(SubscribeRequest(events: ["rig", "params", "state"], minIntervalMs: 50,
+                                                       echo: false, documents: true),
+                                      expecting: EmptyResponse.self)
+            say("subscribed rig, params, state")
+            let reply = try await client.callRaw(PlainRequest("rig.get"))
+            guard let document = reply["document"] else { say("FAILED: rig.get has no document"); exit(1) }
+            let decoded = DocumentDecoder.decode(document, templates: [])
+            say("rig.get    seq \(reply["seq"]?.int ?? -1), '\(decoded.rig.name)'")
+            for chain in decoded.rig.chains {
+                let names = chain.elements.map { element -> String in
+                    switch element {
+                    case .block(let block): Catalogue.resolve(block.componentID).name
+                    case .parallel(let section): "split(\(section.lanes.count))"
+                    }
+                }
+                say("chain      \(chain.name): \(names.joined(separator: " → "))")
+            }
+            if let problem = decoded.problem { say("cannot     \(problem)") }
+
+            try await Task.sleep(for: .seconds(seconds))
+            reader.cancel()
+            await client.close()
+            let seen = await reader.value
+            guard seen.contains(where: { if case .state = $0 { true } else { false } }) else {
+                say("FAILED: no engine.state after subscribing")
+                exit(1)
+            }
+            say("OK         \(seen.count) event(s) in \(Int(seconds)) s")
+            exit(0)
+        } catch {
+            say("FAILED: \(error)")
+            exit(1)
+        }
+    }
+
     static func main() async {
         let arguments = Array(CommandLine.arguments.dropFirst())
         guard arguments.count >= 3, let port = UInt16(arguments[1]) else {
@@ -26,6 +92,10 @@ enum CheckDevice {
         }
         let rigName = arguments.count > 3 ? arguments[3] : "gain0"
         let tuner = arguments.count > 4 && arguments[4] == "tuner"
+        if rigName == "watch" {
+            let seconds = arguments.count > 4 ? Double(arguments[4]) ?? 5 : 5
+            await watch(host: arguments[0], port: port, token: arguments[2], seconds: seconds)
+        }
 
         let client = EngineClient(host: arguments[0], port: port, token: arguments[2])
         do {

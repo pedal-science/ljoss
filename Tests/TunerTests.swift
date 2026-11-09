@@ -46,7 +46,7 @@ func testTunerNodeIsFirstAfterTheInput() {
     check(chain.nodes.count == 5, "input, tuner, the amp's two, output (got \(chain.nodes.count))")
     check(chain.nodes[1].type == DocumentEncoder.tunerNodeType,
           "the tuner is the first node after the input")
-    check(chain.nodes[1].meta["ephemeral"] == DocumentEncoder.tunerMarker,
+    check(chain.nodes[1].meta["ephemeral"]?.string == DocumentEncoder.tunerMarker,
           "the node is marked as the client's, so a resume record can leave it out")
     check(chain.nodes[1].element == DocumentEncoder.tunerElement, "and names where it came from")
 
@@ -137,7 +137,7 @@ func testTunerNodeCarriesTheSwitch() {
         check(mutedNode.params.isEmpty, "a muted tuner declares no parameters")
         check(openNode.params[DocumentEncoder.tunerMuteParam] == .number(0),
               "an open one says so (got \(String(describing: openNode.params)))")
-        check(openNode.meta["ephemeral"] == DocumentEncoder.tunerMarker,
+        check(openNode.meta["ephemeral"]?.string == DocumentEncoder.tunerMarker,
               "and is still marked as the client's")
     }
 }

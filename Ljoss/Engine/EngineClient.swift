@@ -38,7 +38,13 @@ actor EngineClient {
     private let host: String
     private let port: UInt16
     private let token: String
+    private let clientName: String?
     private let queue = DispatchQueue(label: "namchain.client")
+
+    /// Event frames, in the order they arrived (`engine.subscribe`). One stream for the client's
+    /// life: the session reads it in one task, so events are handled in order.
+    nonisolated let events: AsyncStream<EngineEvent>
+    private let eventSink: AsyncStream<EngineEvent>.Continuation
 
     private var connection: NWConnection?
     private var reader: Task<Void, Never>?
@@ -55,11 +61,15 @@ actor EngineClient {
         var timeout: Task<Void, Never>
     }
 
-    init(host: String, port: UInt16, token: String) {
+    init(host: String, port: UInt16, token: String, clientName: String? = nil) {
         self.host = host
         self.port = port
         self.token = token
+        self.clientName = clientName
+        (events, eventSink) = AsyncStream.makeStream(of: EngineEvent.self, bufferingPolicy: .bufferingNewest(4096))
     }
+
+    deinit { eventSink.finish() }
 
     // MARK: - Connecting
 
@@ -86,7 +96,9 @@ actor EngineClient {
         try await waitUntilReady(connection)
         reader = Task { [weak self] in await self?.read(from: connection) }
 
-        return try await call(HelloRequest(token: token.isEmpty ? nil : token),
+        let version = Bundle.main.object(forInfoDictionaryKey: "LjossCommit") as? String
+        return try await call(HelloRequest(token: token.isEmpty ? nil : token,
+                                           client: clientName.map { .init(name: $0, version: version) }),
                               expecting: EngineHello.self)
     }
 
@@ -144,6 +156,20 @@ actor EngineClient {
         let envelope = try decode(EngineEnvelope.self, from: body)
         if !envelope.ok { throw envelope.error ?? EngineFailure(code: "bad_request", message: "refused") }
         return try decode(Response.self, from: body)
+    }
+
+    /// A call whose answer is read as JSON exactly as sent: `rig.get`, whose document's keys are
+    /// engine parameter names that the snake-case decoder would rename.
+    func callRaw(_ request: some EngineRequest) async throws -> JSONValue {
+        var request = request
+        counter += 1
+        let id = String(counter)
+        request.id = id
+        let body = try await transmit(try frame(request), waitingFor: id)
+        let envelope = try decode(EngineEnvelope.self, from: body)
+        if !envelope.ok { throw envelope.error ?? EngineFailure(code: "bad_request", message: "refused") }
+        guard let reply = JSONValue.parse(body) else { throw EngineTransportError.malformed("not JSON") }
+        return reply
     }
 
     private func frame(_ request: some EngineRequest) throws -> Data {
@@ -245,11 +271,14 @@ actor EngineClient {
     }
 
     private func deliver(_ body: Data) {
-        // Nothing is pushed today, so a reply with no id — or one nobody is waiting
-        // for — is a stale answer to a call that already timed out. Dropping it is
+        // A frame with no id is an event (`engine.subscribe`): it goes to `events`. A reply nobody
+        // is waiting for is a stale answer to a call that already timed out, and dropping it is
         // correct; the alternative would be resuming a continuation twice.
-        guard let id = (try? EngineCoding.decoder.decode(EngineEnvelope.self, from: body))?.id,
-              let waiting = pending.removeValue(forKey: id) else { return }
+        guard let id = (try? EngineCoding.decoder.decode(EngineEnvelope.self, from: body))?.id else {
+            if let event = EngineEvent.parse(body) { eventSink.yield(event) }
+            return
+        }
+        guard let waiting = pending.removeValue(forKey: id) else { return }
         waiting.timeout.cancel()
         waiting.continuation.resume(returning: body)
     }

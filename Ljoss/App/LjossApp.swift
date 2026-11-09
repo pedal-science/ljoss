@@ -57,61 +57,59 @@ struct LjossApp: App {
         _assets = State(initialValue: AssetLibrary())
     }
 
+    /// The pedals ljoss knows and the one it shows (D17, O6). Unused by the scripted run.
+    @State private var fleet = PedalFleet()
+
+    /// Whether this run is the video's scripted one, which still owns a rig of its own.
+    private var isDemo: Bool {
+        #if os(macOS)
+        DemoMode.current != nil
+        #else
+        false
+        #endif
+    }
+
     var body: some Scene {
         WindowGroup {
-            ContentView(selection: selection)
-                .environment(library)
-                .environment(exporter)
-                .environment(engine)
-                .environment(localEngine)
-                .environment(assets)
-                .task {
-                    #if os(macOS)
-                    if DemoMode.current != nil {
-                        await engine.connect()
-                        return
-                    }
-                    #endif
-                    // The model folders are scanned before anything is pointed at a device: the
-                    // local engine gives the daemon the folder the scan found the user's models
-                    // in, and waiting for it here is what keeps that from being yesterday's
-                    // answer. Files that have not changed are carried over from the store
-                    // unread, so this costs a walk of the folders.
-                    await assets.scanAtLaunch()
-
-                    // One device at a time, and the choice is made *before* the session is pointed at
-                    // anything. A user who asked for this Mac starts namchaind and connects to it; a
-                    // user with a board configured connects to that. Doing it the other way round —
-                    // connecting to the remembered device first and adopting the local daemon after —
-                    // spends the launch trying a device nobody asked for, failing, and then leaving
-                    // the session unconnected behind the failure it just showed.
-                    let local = LocalEngineStore.load()
-                    if local.wantsLocal {
-                        await localEngine.start(session: engine, settings: local, library: assets)
-                    } else if engine.settings.isComplete {
-                        // Tried again until it answers (EngineSession); a device that was never set
-                        // up leaves the app exactly as it is today.
-                        await engine.connect()
-                    }
+            Group {
+                if isDemo {
+                    ContentView(selection: selection)
+                        .environment(engine)
+                } else {
+                    PedalWindow()
                 }
+            }
+            .environment(library)
+            .environment(exporter)
+            .environment(localEngine)
+            .environment(assets)
+            .environment(fleet)
+            .task {
+                #if os(macOS)
+                if DemoMode.current != nil {
+                    engine.ownsDocument = true
+                    await engine.connect()
+                    return
+                }
+                #endif
+                // Every known pedal is connected, and the network watched for more. There is no
+                // "this computer" pedal any more (D17): the local engine is not started at launch.
+                fleet.start()
+                // The model folders are scanned for the Models & IRs page, which works with no pedal.
+                await assets.scanAtLaunch()
+            }
         }
         .onChange(of: scenePhase) { _, phase in
             #if os(macOS)
             // A scripted run is launched in the background: it must not pause its own session.
             if DemoMode.current != nil { return }
             #endif
-            // Debounced autosaves must not be lost on the way out.
             if phase != .active {
-                library.flush()
-                // Nothing to poll for while nobody is looking. A device that went
-                // away meanwhile is noticed on the next call.
-                engine.pause()
+                // Nothing to poll for while nobody is looking. A pedal that went away meanwhile is
+                // noticed on the next call.
+                fleet.pause()
             } else {
-                engine.resume()
-                // The local engine is not stopped when the app loses focus — that would cut the audio
-                // the moment someone switched windows — so this is only here for the launch case,
-                // where the phase can go active before the task above has run.
-                Task { await startRememberedLocalEngine() }
+                fleet.resume()
             }
         }
         #if os(macOS)
@@ -121,13 +119,5 @@ struct LjossApp: App {
             AboutCommands()
         }
         #endif
-    }
-
-    /// Bring the local engine up if the user's remembered choice says so, and point the session at it.
-    /// Does nothing when it is already running, so this is safe to call on every activation.
-    private func startRememberedLocalEngine() async {
-        let settings = LocalEngineStore.load()
-        guard settings.wantsLocal, !localEngine.state.isUp, localEngine.state != .starting else { return }
-        await localEngine.start(session: engine, settings: settings, library: assets)
     }
 }

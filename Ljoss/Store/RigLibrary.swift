@@ -1,7 +1,12 @@
 import Foundation
 import Observation
 
-/// The user's saved rigs.
+/// The rigs ljoss saved before it stopped owning rigs (D17, O6): read, never written.
+///
+/// ljoss keeps no rigs of its own now; a pedal holds them. What is here is read so the old rigs can be
+/// offered to a pedal once ("Copy ljoss's rigs to this pedal…", O8), and so the video's scripted run
+/// (`DemoMode`) still has a library to hold its rig in memory. Nothing is seeded and nothing is
+/// written: an edit changes the copy in memory, and the files stay exactly as they were.
 ///
 /// One JSON file per rig rather than a single library file: a rig that fails to
 /// decode then costs the user that rig, not their whole library, and duplicate
@@ -42,8 +47,11 @@ final class RigLibrary: RigProviding {
     // MARK: - Loading
 
     func load() {
+        guard FileManager.default.fileExists(atPath: directory.path) else {
+            rigs = []
+            return
+        }
         do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let files = try FileManager.default.contentsOfDirectory(
                 at: directory,
                 includingPropertiesForKeys: nil
@@ -57,15 +65,11 @@ final class RigLibrary: RigProviding {
                 loaded.append(rig)
             }
 
-            if loaded.isEmpty {
-                loaded = RigFactory.starterRigs()
-                for rig in loaded { writeNow(rig) }
-            }
             rigs = loaded.sorted { $0.modifiedAt > $1.modifiedAt }
             lastError = nil
         } catch {
             lastError = "Could not read your rigs: \(error.localizedDescription)"
-            rigs = RigFactory.starterRigs()
+            rigs = []
         }
     }
 
@@ -141,7 +145,6 @@ final class RigLibrary: RigProviding {
         pendingSaves[rig.id]?.cancel()
         pendingSaves[rig.id] = nil
         rigs.removeAll { $0.id == rig.id }
-        try? FileManager.default.removeItem(at: url(for: rig.id))
     }
 
     func rename(_ rig: Rig, to newName: String) {
@@ -181,15 +184,7 @@ final class RigLibrary: RigProviding {
         pendingSaves.removeAll()
     }
 
-    private func writeNow(_ rig: Rig) {
-        do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            let data = try RigJSON.encode(rig)
-            // .atomic keeps a half-written file from ever replacing a good one.
-            try data.write(to: url(for: rig.id), options: .atomic)
-            lastError = nil
-        } catch {
-            lastError = "Could not save “\(rig.name)”: \(error.localizedDescription)"
-        }
-    }
+    /// Nothing is written any more (D17): a pedal holds the rigs, and the files here stay as the last
+    /// build that owned rigs left them.
+    private func writeNow(_ rig: Rig) {}
 }

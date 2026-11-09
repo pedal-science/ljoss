@@ -30,6 +30,12 @@ sources=(
   "$root"/Ljoss/Engine/EngineEdits.swift
   "$root"/Ljoss/Engine/TunerReading.swift
   "$root"/Ljoss/Engine/EngineSettings.swift
+  "$root"/Ljoss/Engine/EngineEvents.swift
+  "$root"/Ljoss/Engine/DocumentDecoder.swift
+  "$root"/Ljoss/Pedal/SSEParser.swift
+  "$root"/Ljoss/Pedal/PedalProtocol.swift
+  "$root"/Ljoss/Pedal/KnownPedals.swift
+  "$root"/Ljoss/Pedal/PedalClient.swift
   "$root"/Ljoss/Views/LevelMeters.swift
   "$root"/Ljoss/App/SavePanel.swift
   "$root"/Ljoss/App/ExportController.swift
@@ -52,6 +58,8 @@ sources=(
   "$root"/Tests/LocalEngineTests.swift
   "$root"/Tests/ExportTests.swift
   "$root"/Tests/TunerTests.swift
+  "$root"/Tests/PedalTests.swift
+  "$root"/Tests/DecoderTests.swift
   "$root"/Tests/main.swift
 )
 

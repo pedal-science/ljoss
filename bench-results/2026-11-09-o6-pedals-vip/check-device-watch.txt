@@ -1,0 +1,8 @@
+hello      protocol 2, connection 12, events yes
+subscribed rig, params, state
+event      engine.state running, health warn
+rig.get    seq 33, 'Bob'
+chain      Guitar: Gain → NAM + Tone Stack
+event      rig.replaced seq 34, switch, Standard, by pedald
+event      engine.state running, health warn
+OK         3 event(s) in 5 s
