@@ -67,9 +67,12 @@ struct BlockTemplate: Decodable, Sendable, Hashable, Identifiable {
         var param: String
         var transform: TemplateTransform
         var unit: String?
+        /// The engine's own bounds, when tighter than the knob's: a value outside is refused by name.
+        var engineRange: [Double]?
 
         enum CodingKeys: String, CodingKey {
             case id, name, kind, min, max, options, `default`, slot, param, transform, unit
+            case engineRange = "engine_range"
         }
     }
 
@@ -134,14 +137,48 @@ struct DecodedRig: Sendable, Hashable {
     var rig: Rig
     /// Why the document can't be drawn as it is: shown, and the rig is never edited. Nil when it can.
     var problem: String?
-    /// The document's own id for each element ljoss made: the `element` of a block, section or lane,
-    /// the `id` of a chain. What an edit names (O7).
-    var origins: [UUID: String] = [:]
+    /// Every id the document gave what ljoss made of it, so an edit encodes back to the same document
+    /// with only the edit changed (O7).
+    var identity = DocumentIdentity()
     /// What each document element is called on screen: a template's name, or an engine block's
     /// types. Keyed by the document's `element`, for naming what a footswitch toggled.
     var titles: [String: String] = [:]
-    /// The engine blocks' nodes as the document has them, by block, for a reader that wants them.
+
+    /// The document's own id for each element ljoss made: the `element` of a block, section or lane,
+    /// the `id` of a chain.
+    var origins: [UUID: String] { identity.elements }
+    /// The engine blocks' nodes as the document has them, by block.
+    var engineNodes: [UUID: [JSONValue]] { identity.engineNodes }
+}
+
+/// The ids and the other things a document holds that a `Rig` has no place for: what `DocumentEncoder`
+/// needs to write a decoded rig back as the same document (D17, O7). Without it every element would
+/// be renamed and every node re-identified, and the pedal would see every edit as a new rig.
+struct DocumentIdentity: Sendable, Hashable {
+    /// The document's `element` (or chain `id`) for each id ljoss made.
+    var elements: [UUID: String] = [:]
+    /// The id of each node, by its element and its role in it: a block's slot, `split` and `mix` for
+    /// a section, `gain` for a lane, `level` for an output, and "" for an input or output node.
+    var nodeIDs: [String: [String: String]] = [:]
+    /// Each node as the document had it, by `<chain id>/<node id>`, for what ljoss doesn't model (`meta`).
+    var originals: [String: JSONValue] = [:]
+    /// Each chain's id and channels.
+    var chains: [UUID: Chain] = [:]
+    /// The engine blocks' nodes, by block.
     var engineNodes: [UUID: [JSONValue]] = [:]
+
+    struct Chain: Sendable, Hashable {
+        var id: String
+        var inputChannel: Int?
+        var outputChannel: Int?
+        var meta: JSONValue?
+    }
+
+    func element(_ id: UUID) -> String { elements[id] ?? id.uuidString }
+
+    func nodeID(_ element: String, _ role: String) -> String? { nodeIDs[element]?[role] }
+
+    func original(chain: String, node: String) -> JSONValue? { originals["\(chain)/\(node)"] }
 }
 
 enum DocumentDecoder {
@@ -161,8 +198,11 @@ enum DocumentDecoder {
             var chain = SignalChain(name: chainName, source: source(of: chainJSON, named: chainName))
             let chainID = chainJSON["id"]?.string ?? "chain-\(index)"
             chain.id = state.uuid(for: chainID, kind: "chain")
+            state.identity.chains[chain.id] = DocumentIdentity.Chain(
+                id: chainID, inputChannel: chainJSON["input_channel"]?.int,
+                outputChannel: chainJSON["output_channel"]?.int, meta: chainJSON["meta"])
             do {
-                try state.walk(chainJSON, into: &chain)
+                try state.walk(chainJSON, id: chainID, into: &chain)
             } catch let failure as Failure {
                 state.note("\(chainName): \(failure.why)")
             } catch {}
@@ -181,7 +221,7 @@ enum DocumentDecoder {
                       layout: chains.count > 1 ? .dual : .single,
                       chains: chains, createdAt: epoch, modifiedAt: epoch)
         return DecodedRig(rig: rig, problem: state.problems.isEmpty ? nil : state.problems.joined(separator: " "),
-                          origins: state.origins, titles: state.titles, engineNodes: state.engineNodes)
+                          identity: state.identity, titles: state.titles)
     }
 
     /// What a chain is for. The document's `meta.source` says, when a client wrote one; otherwise its
@@ -247,9 +287,8 @@ enum DocumentDecoder {
 
     private struct State {
         let templates: [String: BlockTemplate]
-        var origins: [UUID: String] = [:]
+        var identity = DocumentIdentity()
         var titles: [String: String] = [:]
-        var engineNodes: [UUID: [JSONValue]] = [:]
         var problems: [String] = []
 
         // Per chain.
@@ -265,17 +304,22 @@ enum DocumentDecoder {
         /// to the same ids. `kind` keeps a lane and a block that share an element apart.
         mutating func uuid(for element: String, kind: String) -> UUID {
             let id = UUID(uuidString: element) ?? DocumentDecoder.derivedUUID("\(kind):\(element)")
-            origins[id] = element
+            identity.elements[id] = element
             return id
         }
 
-        mutating func walk(_ chain: JSONValue, into out: inout SignalChain) throws {
+        mutating func record(_ node: String, element: String, role: String) {
+            identity.nodeIDs[element, default: [:]][role] = node
+        }
+
+        mutating func walk(_ chain: JSONValue, id chainID: String, into out: inout SignalChain) throws {
             nodes = [:]
             next = [:]
             visited = []
             for node in chain["nodes"]?.array ?? [] {
                 guard let id = node["id"]?.string else { throw Failure(why: "a node has no id") }
                 nodes[id] = node
+                identity.originals["\(chainID)/\(id)"] = node
             }
             for connection in chain["connections"]?.array ?? [] {
                 guard let from = connection["from"]?.string, let to = connection["to"]?.string else { continue }
@@ -292,8 +336,12 @@ enum DocumentDecoder {
             guard outputs.count == 1, let output = outputs.first, let outputID = output["id"]?.string else {
                 throw Failure(why: "it has \(outputs.count) outputs, and ljoss draws a chain with one")
             }
-            out.input.id = uuid(for: input["element"]?.string ?? inputID, kind: "input")
-            out.output.id = uuid(for: output["element"]?.string ?? outputID, kind: "output")
+            let inputElement = input["element"]?.string ?? inputID
+            let outputElement = output["element"]?.string ?? outputID
+            out.input.id = uuid(for: inputElement, kind: "input")
+            out.output.id = uuid(for: outputElement, kind: "output")
+            record(inputID, element: inputElement, role: "")
+            record(outputID, element: outputElement, role: "")
             visited.insert(inputID)
 
             let outs = next[inputID] ?? []
@@ -305,6 +353,7 @@ enum DocumentDecoder {
                node["type"]?.string == "nc.gain", node["meta"]?["template"] == nil,
                let element = output["element"]?.string, last.element == element {
                 if let db = node["gain_db"]?.double { out.output.values["level"] = .number(db) }
+                if let id = node["id"]?.string { record(id, element: element, role: "level") }
                 groups.removeLast()
             }
             out.elements = try elements(groups)
@@ -371,6 +420,7 @@ enum DocumentDecoder {
                 if let last = groups.last, isLaneGain(last) {
                     let node = last.nodes[0]
                     laneElement = last.element
+                    if let gainID = node["id"]?.string { record(gainID, element: laneElement, role: "gain") }
                     let gain = node["gain"]?.double ?? node["gain_db"].flatMap { $0.double.map { pow(10, $0 / 20) } } ?? 1
                     lane.isMuted = gain == 0
                     lane.invertPhase = gain < 0
@@ -386,6 +436,8 @@ enum DocumentDecoder {
             guard after.count == 1 else { throw Failure(why: "the mix '\(mix)' doesn't lead on to one node") }
             var section = ParallelSection(lanes: lanes)
             section.id = uuid(for: element, kind: "section")
+            record(id, element: element, role: "split")
+            record(mix, element: element, role: "mix")
             titles[element] = "Split"
             pendingSections[element] = section
             return (Group(element: element, nodes: [split]), after[0].to)
@@ -433,6 +485,10 @@ enum DocumentDecoder {
                 var block = Block(componentID: template.id, isEnabled: enabled, values: values)
                 block.id = id
                 titles[group.element] = template.name
+                for (index, spec) in template.nodes.enumerated() {
+                    let node = DocumentDecoder.node(for: spec, at: index, in: group.nodes, element: group.element)
+                    if let nodeID = node["id"]?.string { record(nodeID, element: group.element, role: spec.slot) }
+                }
                 return block
             }
             let types = group.nodes.map { $0["type"]?.string ?? "?" }
@@ -441,7 +497,7 @@ enum DocumentDecoder {
                               values: DocumentDecoder.engineValues(group.nodes, element: group.element))
             block.id = id
             titles[group.element] = DocumentDecoder.engineName(componentID)
-            engineNodes[id] = group.nodes
+            identity.engineNodes[id] = group.nodes
             return block
         }
     }
@@ -465,7 +521,7 @@ enum DocumentDecoder {
         guard nodes.count == template.nodes.count else { return nil }
         var values: [String: ParamValue] = [:]
         for (index, spec) in template.nodes.enumerated() {
-            let node = nodes.first { slot(of: $0, element: element) == spec.slot } ?? nodes[index]
+            let node = Self.node(for: spec, at: index, in: nodes, element: element)
             guard node["type"]?.string == spec.type, let fields = node.object else { return nil }
             for (key, value) in fields where !reservedKeys.contains(key) {
                 if let fixed = spec.fixed[key] {
@@ -510,12 +566,37 @@ enum DocumentDecoder {
         }
     }
 
-    /// An engine block's parameters as values, keyed `<slot>.<param>` (or `<node id>.<param>`), so a
-    /// reader can show them; `engine.model` and `engine.ir` too, so the canvas names the file.
+    /// The node a template's slot is: the one whose slot says so, else the one at its position.
+    static func node(for spec: BlockTemplate.Node, at index: Int, in nodes: [JSONValue], element: String) -> JSONValue {
+        nodes.first { slot(of: $0, element: element) == spec.slot } ?? nodes[min(index, nodes.count - 1)]
+    }
+
+    /// The parameters of an engine type that name a file: the schema's, when a pedal's is installed,
+    /// and the ones every engine has.
+    static func fileParams(_ type: String) -> [String: AssetKind] {
+        var params = ActiveBlocks.shared.engineAssets(type)
+        switch type {
+        case "nc.nam": params["model"] = .model
+        case "nc.cab.ir", "fx.cab.ir": params["ir"] = .ir
+        default: break
+        }
+        return params
+    }
+
+    /// The key an engine block's parameter has in `Block.values`: the parameter's own id for a block
+    /// of one node (so the schema's controls edit it), `<slot>.<param>` for one of several, and
+    /// `engine.model`/`engine.ir` for a file, so the canvas names it and the picker chooses it.
+    static func engineKey(_ param: String, type: String, slot: String, nodes: Int) -> String {
+        if let kind = fileParams(type)[param] { return kind.valueKey }
+        return nodes == 1 ? param : "\(slot).\(param)"
+    }
+
+    /// An engine block's parameters as values (`engineKey`).
     static func engineValues(_ nodes: [JSONValue], element: String) -> [String: ParamValue] {
         var values: [String: ParamValue] = [:]
         for node in nodes {
             let prefix = slot(of: node, element: element) ?? node["id"]?.string ?? "?"
+            let type = node["type"]?.string ?? ""
             for (key, value) in node.object ?? [:] where !reservedKeys.contains(key) {
                 let param: ParamValue? = switch value {
                 case .number(let n): .number(n)
@@ -524,9 +605,7 @@ enum DocumentDecoder {
                 default: nil
                 }
                 guard let param else { continue }
-                values["\(prefix).\(key)"] = param
-                if node["type"]?.string == "nc.nam", key == "model" { values["engine.model"] = param }
-                if key == "ir" { values["engine.ir"] = param }
+                values[engineKey(key, type: type, slot: prefix, nodes: nodes.count)] = param
             }
         }
         return values

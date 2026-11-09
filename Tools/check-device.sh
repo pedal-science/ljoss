@@ -23,6 +23,7 @@ sources=(
   "$root"/Ljoss/Store/RigFactory.swift
   "$root"/Ljoss/Catalogue/Catalogue.swift
   "$root"/Ljoss/Catalogue/CatalogueData.swift
+  "$root"/Ljoss/Catalogue/Templates.swift
   "$root"/Ljoss/Engine/EngineDocument.swift
   "$root"/Ljoss/Engine/BlockMapping.swift
   "$root"/Ljoss/Engine/DocumentEncoder.swift

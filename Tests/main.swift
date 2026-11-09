@@ -87,6 +87,8 @@ testDecoderSaysWhatItCannotShow()
 testTemplateTransformsBothWays()
 testChangesAreSaidAsRigpaSaysThem()
 testAdoptionFollowsTheTargetGeneration()
+testEncodingFromTheTemplatesRoundTrips()
+testEncodingRigpasNodesRoundTrips()
 print("")
 if failures == 0 {
     print("PASS")

@@ -51,6 +51,31 @@ enum TransformResult: Sendable {
 
 extension ParamTransform {
 
+    /// The engine's value back as this app's: the transform run backwards, so a value read from
+    /// the pedal's document lands on the knob that would have sent it. Nil for a value the
+    /// transform can't have produced (an option it doesn't map, a zero span).
+    func invert(_ engine: EngineValue) -> ParamValue? {
+        switch self {
+        case .option(let map):
+            let text: String? = switch engine {
+            case .string(let s): s
+            case .number(let n): TemplateTransform.plain(n)
+            case .flag: nil
+            }
+            return map.first { $0.value == text }.map { .option($0.key) }
+        default:
+            guard case .number(let v) = engine else { return nil }
+            switch self {
+            case .direct: return .number(v)
+            case .knobDecibels(let span): return span == 0 ? nil : .number(v / span * 5 + 5)
+            case .knobFraction(let top): return top == 0 ? nil : .number(v / top * 10)
+            case .knobAttenuation(let floor): return floor == 0 ? nil : .number((floor - v) / floor * 10)
+            case .multiplied(let by): return by == 0 ? nil : .number(v / by)
+            case .option: return nil
+            }
+        }
+    }
+
     func apply(_ stored: ParamValue) -> TransformResult {
         switch self {
         case .direct:
@@ -177,6 +202,11 @@ struct BlockMapping: Hashable, Sendable {
     /// the inspector so a knob that cannot reach the device says so.
     var outOfBand: [String: String]
 
+    /// Built from one of the pedal's block templates (`Templates`) rather than this table. The
+    /// encoder then writes `meta.template` and `meta.slot` on every node it makes, so rigpa and
+    /// ljoss both know which block the nodes are (D17).
+    var fromTemplate = false
+
     /// Every asset this block needs the user to choose before it can be sent.
     var requiredAssets: [AssetKind] {
         nodes.flatMap { $0.assets.values }
@@ -187,10 +217,16 @@ struct BlockMapping: Hashable, Sendable {
 
 enum BlockMappings {
 
-    static func mapping(for componentID: String) -> BlockMapping? { table[componentID] }
+    /// The pedal's own blocks first, while one is active (`ActiveBlocks`), then this table.
+    static func mapping(for componentID: String) -> BlockMapping? {
+        if let active = ActiveBlocks.shared.mapping(for: componentID) { return active }
+        return ActiveBlocks.shared.isActive ? nil : table[componentID]
+    }
 
     /// Whether the engine can render this block at all.
-    static func isMapped(_ componentID: String) -> Bool { table[componentID] != nil }
+    static func isMapped(_ componentID: String) -> Bool {
+        mapping(for: componentID) != nil || componentID.hasPrefix(DocumentDecoder.enginePrefix)
+    }
 
     static var mappedIDs: [String] { table.keys.sorted() }
 

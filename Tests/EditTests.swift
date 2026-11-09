@@ -156,7 +156,14 @@ func testWhatStreams() {
         block.isEnabled = false
         bypassed.chains[0].elements[0] = .block(block)
     }
-    check(isStructural(change(gain, bypassed)), "a bypass is structural, for now")
+    if case .bypass(let edits) = change(gain, bypassed) {
+        check(edits.count == 1 && edits[0].bypass, "a bypass is a bypass op on each node of the block")
+        let op = String(decoding: (try? EngineCoding.encoder.encode(edits.requests[0].ops[0])) ?? Data(), as: UTF8.self)
+        check(op.contains("\"op\":\"bypass\"") && op.contains("\"bypass\":true") && !op.contains("param"),
+              "a bypass op as the engine reads it")
+    } else {
+        check(false, "a bypass is a bypass op on each node of the block")
+    }
     var longer = gain
     longer.chains[0].elements.append(.block(Block(componentID: "util.gain")))
     check(isStructural(change(gain, longer)), "adding a block is structural")

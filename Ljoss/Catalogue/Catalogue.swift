@@ -74,6 +74,7 @@ enum Catalogue {
     }
 
     static func resolve(_ id: String) -> ComponentSpec {
+        if let spec = ActiveBlocks.shared.spec(id) { return spec }
         if let spec = index[id] { return spec }
         if id.hasPrefix(DocumentDecoder.enginePrefix) { return engineBlock(id) }
         return placeholder(for: id)
@@ -87,8 +88,14 @@ enum Catalogue {
                              SourceKind.allCases.map { $0 }, "cpu", [])
     }
 
+    /// What the palette offers: the pedal's blocks while one is being edited (`ActiveBlocks`), else
+    /// this app's own.
+    static var offered: [ComponentSpec] {
+        ActiveBlocks.shared.isActive ? ActiveBlocks.shared.components : allComponents
+    }
+
     static func components(for source: SourceKind, category: ComponentCategory? = nil) -> [ComponentSpec] {
-        allComponents.filter { spec in
+        offered.filter { spec in
             spec.suits(source) && (category == nil || spec.category == category)
         }
     }
@@ -107,7 +114,7 @@ enum Catalogue {
     /// palette never shows an empty tab.
     static func categories(for source: SourceKind) -> [ComponentCategory] {
         ComponentCategory.allCases.filter { cat in
-            allComponents.contains { $0.category == cat && $0.suits(source) }
+            offered.contains { $0.category == cat && $0.suits(source) }
         }
     }
 

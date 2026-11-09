@@ -7,7 +7,7 @@ final class RigEditor {
 
     var rig: Rig {
         didSet {
-            guard rig != oldValue else { return }
+            guard rig != oldValue, !adopting else { return }
             library?.update(rig)
             // The device is told separately and decides for itself when: a drag is
             // local, a drop is one commit, and the session's own debounce coalesces
@@ -37,6 +37,25 @@ final class RigEditor {
     /// A rig shown, not edited: what a pedal is playing (D17, O6). Nothing can be picked up, and
     /// with no library and no engine an assignment to `rig` goes nowhere but the screen.
     let isReadOnly: Bool
+
+    @ObservationIgnored private var adopting = false
+
+    /// Show what the pedal now holds, without sending it back: another app's change, or this app's
+    /// own read back (D17, O7). An element that has gone takes its selection with it.
+    func adopt(_ new: Rig) {
+        guard new != rig else { return }
+        adopting = true
+        rig = new
+        adopting = false
+        if let selection, !contains(selection) { self.selection = nil }
+    }
+
+    private func contains(_ selection: Selection) -> Bool {
+        switch selection {
+        case .block(let id), .parallel(let id): rig.address(ofElement: id) != nil
+        case .input(let id), .output(let id): rig.chains.contains { $0.id == id }
+        }
+    }
 
     init(rig: Rig, library: RigLibrary?, engine: EngineSession? = nil, isReadOnly: Bool = false) {
         self.rig = rig

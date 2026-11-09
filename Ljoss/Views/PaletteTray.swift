@@ -193,18 +193,26 @@ struct PaletteItem: View {
         .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .reportGlobalFrame(generation: generation) { editor.registry.setPaletteItem(spec.id, rect: $0) }
         .onDisappear { editor.registry.removePaletteItem(spec.id) }
-        .onTapGesture {
-            // Tapping is the no-drag route: append to the end of the matching chain.
-            if let chain = editor.rig.activeChains.first(where: { $0.source == spec.category.preferredSource(for: spec) })
-                ?? editor.rig.activeChains.first {
-                editor.append(componentID: spec.id, toChain: chain.id)
-            }
-        }
+        .onTapGesture(perform: add)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(Text(spec.name))
+        .accessibilityAddTraits(.isButton)
+        // The same as a tap, for VoiceOver and anything else that presses rather than taps.
+        .accessibilityAction { add() }
         .accessibilityHint(Text(isUnplayable
                                 ? "Not available on the connected device. Double tap to add anyway, or drag onto the chain"
                                 : "Double tap to add to the end of the chain, or drag onto the chain"))
+    }
+}
+
+extension PaletteItem {
+    /// Tapping is the no-drag route: append to the end of the matching chain.
+    func add() {
+        guard !editor.isReadOnly else { return }
+        if let chain = editor.rig.activeChains.first(where: { $0.source == spec.category.preferredSource(for: spec) })
+            ?? editor.rig.activeChains.first {
+            editor.append(componentID: spec.id, toChain: chain.id)
+        }
     }
 }
 

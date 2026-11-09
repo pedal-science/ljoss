@@ -67,6 +67,29 @@ final class PedalSession: Identifiable {
     /// Told when the pedal says who it is, so the fleet can remember it.
     @ObservationIgnored var onInfo: ((PedalInfo) -> Void)?
 
+    /// Told when the blocks this pedal offers change (its templates or its engine's schema), so the
+    /// fleet can install them while this pedal is the one being edited.
+    @ObservationIgnored var onBlocks: (() -> Void)?
+
+    /// The engine's schema, for the palette.
+    @ObservationIgnored private(set) var schema: [SchemaNode] = []
+
+    /// Something to say that isn't a change: a conflict, a refused command.
+    private(set) var notice: String?
+
+    /// How far undo and redo can go for the running rig, as pedald says.
+    var canUndo: Bool { (history?.undo ?? 0) > 0 }
+    var canRedo: Bool { (history?.redo ?? 0) > 0 }
+
+    /// Whether the rig on screen can be edited: a connected pedal, its document read, and nothing in
+    /// it ljoss can't draw.
+    var canEdit: Bool { link.isOnline && engine.connection.isOnline && decoded != nil && decoded?.problem == nil }
+
+    /// The gesture an edit belongs to. A new one after a pause, so a knob turned in one movement is one
+    /// undo step on the pedal and the next movement another (D17: pedald groups by `gesture:` tag).
+    @ObservationIgnored private var gesture = UUID()
+    @ObservationIgnored private var lastEditAt = Date.distantPast
+
     @ObservationIgnored private var token: String
     @ObservationIgnored private var runner: Task<Void, Never>?
     @ObservationIgnored private var lastEventID: String?
@@ -82,6 +105,14 @@ final class PedalSession: Identifiable {
                                                              token: token),
                                     clientName: PedalClient.clientName)
         engine.listener = { [weak self] news in self?.engineNews(news) }
+        engine.tagProvider = { [weak self] in self?.gestureTag() }
+    }
+
+    private func gestureTag() -> String {
+        let now = Date()
+        if now.timeIntervalSince(lastEditAt) > 0.8 { gesture = UUID() }
+        lastEditAt = now
+        return "gesture:\(gesture.uuidString.lowercased())"
     }
 
     var name: String { record.name }
@@ -165,7 +196,13 @@ final class PedalSession: Identifiable {
         async let rigs: Void = refreshRigs()
         async let catalogue: Void = refreshCatalogue()
         async let files: Void = refreshFiles()
-        _ = await (rigs, catalogue, files)
+        async let running: Void = refreshRunning()
+        _ = await (rigs, catalogue, files, running)
+    }
+
+    private func refreshRunning() async {
+        guard let reply = try? await client.get("/running", as: PedalRunningReply.self) else { return }
+        history = PedalHistoryState(rig: reply.rig, undo: reply.undo, redo: reply.redo)
     }
 
     private func refreshRigs() async {
@@ -177,6 +214,7 @@ final class PedalSession: Identifiable {
         guard let catalogue = try? await client.get("/catalogue", as: PedalCatalogue.self) else { return }
         templates = catalogue.templates
         refusedTemplates = catalogue.refused
+        onBlocks?()
         redecode()
     }
 
@@ -228,6 +266,14 @@ final class PedalSession: Identifiable {
         switch news {
         case .rig(let document, let seq):
             show(document, seq: seq)
+        case .sent(let document, let seq):
+            // This app's own edit, which the engine doesn't echo: the pedal holds it now.
+            show(document.json, seq: seq)
+        case .conflict:
+            notice = "\(name) changed while you were editing, so ljoss shows its version and your last change wasn't made."
+        case .schema(let nodes):
+            schema = nodes
+            onBlocks?()
         case .event(let event):
             switch event {
             case .replaced(let seq, _, let name, let document, let origin):
@@ -266,6 +312,66 @@ final class PedalSession: Identifiable {
         guard let document else { return }
         let fresh = DocumentDecoder.decode(document, templates: templates)
         if fresh != decoded { decoded = fresh }
+        // The engine edits against this, unless it can't be drawn (and so isn't edited).
+        if fresh.problem == nil {
+            engine.adopt(rig: fresh.rig, identity: fresh.identity, document: EngineDocument(json: document), seq: seq)
+        } else {
+            engine.forgetDocument()
+        }
+    }
+
+    // MARK: - Commands (pedald)
+
+    /// Play a rig: what a footswitch does, with the cause `app` (D17: picking a rig plays it).
+    func play(_ rig: String) async { await command("PUT", "/running", ["rig": .string(rig)], doing: "play \(rig)") }
+
+    func undo() async { await command("POST", "/undo", nil, doing: "undo") }
+    func redo() async { await command("POST", "/redo", nil, doing: "redo") }
+
+    /// A new empty rig, placed after the running one and played.
+    func newRig(named name: String) async {
+        await command("POST", "/library/rigs", ["name": .string(name), "from": .null, "load": .bool(true)],
+                      doing: "make \(name)")
+    }
+
+    func duplicate(_ rig: String, as name: String) async {
+        await command("POST", "/library/rigs", ["name": .string(name), "from": .string(rig), "load": .bool(true)],
+                      doing: "copy \(rig)")
+    }
+
+    func rename(_ rig: String, to name: String) async {
+        await command("POST", PedalClient.rigPath(rig, "/rename"), ["to": .string(name)], doing: "rename \(rig)")
+    }
+
+    /// Delete a rig. Deleting the playing one moves the pedal to its bank neighbour (pedald's rule).
+    func delete(_ rig: String) async { await command("DELETE", PedalClient.rigPath(rig), nil, doing: "delete \(rig)") }
+
+    /// The banks in footswitch order: at most 8 rigs each, none empty, every rig one the pedal has.
+    func setBanks(_ banks: [[String]]) async {
+        await command("PUT", "/bank", ["banks": .array(banks.map { .array($0.map(JSONValue.string)) })],
+                      doing: "reorder the banks")
+    }
+
+    /// A name no rig has yet: `base`, else `base 2`, `base 3`…
+    func freeName(_ base: String) -> String {
+        let taken = Set(rigs.map(\.name))
+        guard taken.contains(base) else { return base }
+        var n = 2
+        while taken.contains("\(base) \(n)") { n += 1 }
+        return "\(base) \(n)"
+    }
+
+    func dismissNotice() { notice = nil }
+
+    private func command(_ method: String, _ path: String, _ body: [String: JSONValue]?, doing what: String) async {
+        do {
+            try await client.send(method, path, body: body.map(JSONValue.object))
+            notice = nil
+        } catch let error as PedalError {
+            notice = "Couldn't \(what): \(error.message)"
+        } catch {
+            notice = "Couldn't \(what): \(error.localizedDescription)"
+        }
     }
 
     private func say(_ text: String) {

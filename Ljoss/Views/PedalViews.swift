@@ -57,6 +57,7 @@ struct PedalDot: View {
 struct PedalSidebar: View {
     @Environment(PedalFleet.self) private var fleet
     @Binding var adding: AddPedalRequest?
+    @State private var action: RigAction?
 
     var body: some View {
         @Bindable var fleet = fleet
@@ -103,10 +104,18 @@ struct PedalSidebar: View {
             }
 
             if let pedal = fleet.selected, pedal.link.isOnline {
-                PedalRigsSection(pedal: pedal)
+                PedalRigsSection(pedal: pedal, action: $action)
             }
         }
         .navigationTitle("Pedals")
+        .sheet(item: $action) { action in
+            if let pedal = fleet.selected {
+                switch action.kind {
+                case .rename: RenameRigSheet(pedal: pedal, rig: action.rig)
+                case .banks, .new: BanksSheet(pedal: pedal)
+                }
+            }
+        }
     }
 }
 
@@ -126,13 +135,28 @@ struct PedalRow: View {
     }
 }
 
-/// The selected pedal's rigs, by bank, the playing one marked. Read only in this milestone: picking a
-/// rig plays it once ljoss edits through the pedal (O7).
+/// The selected pedal's rigs, by bank, the playing one marked. Picking one plays it (D17); its menu
+/// copies, renames and deletes it, on the pedal.
 struct PedalRigsSection: View {
     let pedal: PedalSession
+    @Binding var action: RigAction?
 
     var body: some View {
         let banked = Set(pedal.banks.banks.flatMap { $0 })
+        Section {
+            HStack {
+                Button {
+                    Task { await pedal.newRig(named: pedal.freeName("New Rig")) }
+                } label: { Label("New Rig", systemImage: "plus") }
+                Spacer()
+                Button("Banks…") { action = RigAction(kind: .banks) }
+                    .disabled(pedal.banks.banks.isEmpty)
+            }
+            .buttonStyle(.borderless)
+            .selectionDisabled()
+        } header: {
+            Text("Rigs on \(pedal.name)")
+        }
         ForEach(Array(pedal.banks.banks.enumerated()), id: \.offset) { index, bank in
             Section("Bank \(index + 1)") {
                 ForEach(bank, id: \.self) { name in row(name) }
@@ -147,15 +171,29 @@ struct PedalRigsSection: View {
     }
 
     private func row(_ name: String) -> some View {
-        HStack {
-            Text(name).lineLimit(1)
-            Spacer()
-            if pedal.running?.rig == name {
-                Image(systemName: "speaker.wave.2.fill").foregroundStyle(.tint)
-                    .accessibilityLabel(Text("Playing"))
+        Button {
+            Task { await pedal.play(name) }
+        } label: {
+            HStack {
+                Text(name).lineLimit(1)
+                Spacer()
+                if pedal.running?.rig == name {
+                    Image(systemName: "speaker.wave.2.fill").foregroundStyle(.tint)
+                        .accessibilityLabel(Text("Playing"))
+                }
             }
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
         .selectionDisabled()
+        .contextMenu {
+            Button("Play") { Task { await pedal.play(name) } }
+            Button("Duplicate") { Task { await pedal.duplicate(name, as: pedal.freeName("\(name) copy")) } }
+            Button("Rename…") { action = RigAction(kind: .rename, rig: name) }
+            Divider()
+            Button("Delete", role: .destructive) { Task { await pedal.delete(name) } }
+        }
+        .accessibilityIdentifier("rig.\(name)")
     }
 }
 
@@ -170,7 +208,8 @@ struct PedalDetail: View {
         if let pedal = fleet.selected {
             if pedal.link.isOnline, let decoded = pedal.decoded {
                 PedalRigView(pedal: pedal, decoded: decoded, openSettings: openSettings)
-                    .id(pedal.id)
+                    // Built again when it becomes editable or stops being: the editor's read-only flag is fixed.
+                    .id("\(pedal.id)|\(pedal.canEdit)")
             } else if pedal.link.isOnline {
                 ProgressView("Reading what \(pedal.name) is playing…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -200,54 +239,43 @@ struct PedalDetail: View {
     }
 }
 
-/// What a pedal is playing: its document, drawn by the canvas and never edited here.
+/// What a pedal is playing, from its own document, edited through the pedal (D17, O7): a knob is a
+/// tagged patch, a structural change a guarded `rig.apply`, and undo is the pedal's. A document ljoss
+/// can't draw is shown read only, with the reason.
 struct PedalRigView: View {
     let pedal: PedalSession
     let decoded: DecodedRig
     var openSettings: () -> Void
 
     @State private var editor: RigEditor
-    @AppStorage("wrapsChains") private var wrapsChains = true
 
     init(pedal: PedalSession, decoded: DecodedRig, openSettings: @escaping () -> Void) {
         self.pedal = pedal
         self.decoded = decoded
         self.openSettings = openSettings
-        _editor = State(initialValue: RigEditor(rig: decoded.rig, library: nil, engine: nil, isReadOnly: true))
+        _editor = State(initialValue: RigEditor(rig: decoded.rig, library: nil, engine: pedal.engine,
+                                                isReadOnly: !pedal.canEdit))
     }
 
     var body: some View {
         VStack(spacing: 0) {
             header
             Divider()
-            ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: 20) {
-                    ForEach(editor.rig.activeChains) { chain in
-                        ChainRowView(chain: chain, wraps: wrapsChains)
-                    }
-                }
-                .padding(.vertical, 16)
-            }
-            .meterReadings()
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            RigEditorView(editor: editor, editsPedal: true, openSettings: openSettings)
         }
-        .environment(editor)
-        .onChange(of: decoded.rig) { _, rig in editor.rig = rig }
+        .onChange(of: decoded.rig) { _, rig in editor.adopt(rig) }
         .navigationTitle(decoded.rig.name)
         #if os(macOS)
         .navigationSubtitle(BuildInfo.label)
         #endif
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                EngineStatusControl(openSettings: openSettings)
-            }
-            ToolbarItem(placement: .primaryAction) {
-                Toggle(isOn: $wrapsChains) {
-                    Label { Text("Wrap") } icon: { WrapToggleIcon(wraps: wrapsChains) }
-                }
-                .toggleStyle(.button)
-                .help(wrapsChains ? "Wrap on: chains continue on the next row"
-                                  : "Wrap off: chains stay on one row and scroll")
+            ToolbarItemGroup(placement: .navigation) {
+                Button { Task { await pedal.undo() } } label: { Label("Undo", systemImage: "arrow.uturn.backward") }
+                    .disabled(!pedal.canUndo)
+                    .help("Undo the last edit to this rig, whoever made it")
+                Button { Task { await pedal.redo() } } label: { Label("Redo", systemImage: "arrow.uturn.forward") }
+                    .disabled(!pedal.canRedo)
+                    .help("Redo")
             }
         }
     }
@@ -265,9 +293,10 @@ struct PedalRigView: View {
                 }
                 if let running = pedal.running, let rig = running.rig, !pedal.rigs.contains(where: { $0.name == rig }) {
                     Text("Not in the library").font(.caption).foregroundStyle(.secondary)
+                } else if let saved = pedal.saved, saved.rig == pedal.running?.rig {
+                    Text("Saved on the pedal").font(.caption).foregroundStyle(.tertiary)
                 }
                 Spacer()
-                Text("Viewing · editing comes next").font(.caption).foregroundStyle(.tertiary)
             }
             if let place = PedalWords.place(pedal.running) {
                 Text(place).font(.callout).foregroundStyle(.secondary)
@@ -277,8 +306,16 @@ struct PedalRigView: View {
                     .font(.callout.weight(.medium))
                     .accessibilityIdentifier("pedal.lastChange")
             }
+            if let notice = pedal.notice {
+                HStack(spacing: 8) {
+                    Label(notice, systemImage: "info.circle")
+                        .font(.callout).foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("OK") { pedal.dismissNotice() }.controlSize(.small)
+                }
+            }
             if let problem = decoded.problem {
-                Label(problem, systemImage: "exclamationmark.triangle")
+                Label("Shown, not edited: \(problem)", systemImage: "exclamationmark.triangle")
                     .font(.callout).foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -286,6 +323,119 @@ struct PedalRigView: View {
         .padding(.horizontal, 20)
         .padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+// MARK: - Rigs and banks
+
+/// What a rig row can ask for.
+struct RigAction: Identifiable {
+    enum Kind { case rename, banks, new }
+    var id = UUID()
+    var kind: Kind
+    var rig: String = ""
+}
+
+struct RenameRigSheet: View {
+    let pedal: PedalSession
+    let rig: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                TextField("Name", text: $name)
+            }
+            .formStyle(.grouped)
+            .navigationTitle("Rename \(rig)")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Rename") {
+                        let to = name.trimmingCharacters(in: .whitespaces)
+                        Task { await pedal.rename(rig, to: to) }
+                        dismiss()
+                    }
+                    .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty || name == rig)
+                }
+            }
+        }
+        .frame(minWidth: 360, minHeight: 160)
+        .onAppear { name = rig }
+    }
+}
+
+/// The banks in footswitch order, reordered by dragging (D17: banks are viewed and reordered from
+/// both apps). A rig dragged under another bank's heading moves to that bank; Save sends them to the
+/// pedal, which refuses a bank of more than 8.
+struct BanksSheet: View {
+    let pedal: PedalSession
+    @Environment(\.dismiss) private var dismiss
+
+    private enum Row: Hashable, Identifiable {
+        case bank(Int)
+        case rig(String)
+        var id: Self { self }
+    }
+
+    @State private var rows: [Row] = []
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(rows) { row in
+                    switch row {
+                    case .bank(let index):
+                        Text("Bank \(index + 1)").font(.headline).moveDisabled(true)
+                    case .rig(let name):
+                        Label(name, systemImage: "line.3.horizontal")
+                            // Reordering without a drag: for VoiceOver, and the keyboard's rotor.
+                            .accessibilityAction(named: Text("Move Up")) { move(row, by: -1) }
+                            .accessibilityAction(named: Text("Move Down")) { move(row, by: 1) }
+                    }
+                }
+                .onMove { rows.move(fromOffsets: $0, toOffset: $1) }
+            }
+            .navigationTitle("Banks")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        let banks = Self.banks(from: rows)
+                        Task { await pedal.setBanks(banks) }
+                        dismiss()
+                    }
+                    .disabled(Self.banks(from: rows) == pedal.banks.banks)
+                }
+            }
+        }
+        .frame(minWidth: 360, minHeight: 420)
+        .onAppear {
+            rows = pedal.banks.banks.enumerated().flatMap { index, bank in [Row.bank(index)] + bank.map(Row.rig) }
+        }
+    }
+
+    /// One place up or down, past a bank's heading into the bank beside it.
+    private func move(_ row: Row, by step: Int) {
+        guard let index = rows.firstIndex(of: row) else { return }
+        let target = index + step
+        guard target > 0, target < rows.count else { return }
+        rows.swapAt(index, target)
+    }
+
+    /// The rigs under each heading, headings with nothing under them left out (the pedal has no empty bank).
+    private static func banks(from rows: [Row]) -> [[String]] {
+        var banks: [[String]] = []
+        for row in rows {
+            switch row {
+            case .bank: banks.append([])
+            case .rig(let name):
+                if banks.isEmpty { banks.append([]) }
+                banks[banks.count - 1].append(name)
+            }
+        }
+        return banks.filter { !$0.isEmpty }
     }
 }
 

@@ -63,6 +63,92 @@ enum CheckStreaming {
         return value
     }
 
+    /// D17, O7: edit what the pedal is playing, from its own document, as ljoss does now. Knobs go as
+    /// tagged ramps, a bypass as a `bypass` op, and a structural edit made against a document that has
+    /// since moved on is refused as `conflict` and read again.
+    @MainActor
+    static func editThroughThePedal(session: EngineSession, host: String, port: UInt16, token: String) async throws -> [String] {
+        var failures: [String] = []
+        let watcher = EngineClient(host: host, port: port, token: token, clientName: "check-watch")
+        _ = try await watcher.connect()
+        _ = try await watcher.call(SubscribeRequest(events: ["rig", "params"], minIntervalMs: 0, echo: true, documents: true),
+                                   expecting: EmptyResponse.self)
+        let seen = Task { () -> [EngineEvent] in
+            var events: [EngineEvent] = []
+            for await event in watcher.events { events.append(event) }
+            return events
+        }
+
+        var conflicts = 0
+        session.tagProvider = { "gesture:check-streaming" }
+        session.listener = { news in
+            if case .conflict = news { conflicts += 1 }
+        }
+        func adoptRunning() async throws -> DecodedRig {
+            let reply = try await watcher.callRaw(PlainRequest("rig.get"))
+            let document = reply["document"] ?? .null
+            let decoded = DocumentDecoder.decode(document, templates: [])
+            session.adopt(rig: decoded.rig, identity: decoded.identity, document: EngineDocument(json: document),
+                          seq: reply["seq"]?.int)
+            return decoded
+        }
+
+        var decoded = try await adoptRunning()
+        guard let again = DocumentEncoder.encode(decoded.rig, identity: decoded.identity).document,
+              let held = EngineDocument(json: (try await watcher.callRaw(PlainRequest("rig.get")))["document"] ?? .null),
+              again.normalized == held.normalized else {
+            return ["the running document doesn't encode back to itself"]
+        }
+        say("pedal      the running document decodes and encodes back to itself")
+
+        // A knob on the gain block, which the pedal's document holds as an engine block.
+        var rig = decoded.rig
+        guard case .block(let gainBlock) = rig.chains[0].elements[0] else { return ["no first block"] }
+        for step in 0...20 {
+            rig.mutateBlock(id: gainBlock.id) { $0.values["gain_db"] = .number(-12 + Double(step) * 0.5) }
+            session.rigDidChange(rig)
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try await Task.sleep(for: .milliseconds(300))
+
+        // The other way from where it is: a bypass op.
+        rig.mutateBlock(id: gainBlock.id) { $0.isEnabled.toggle() }
+        session.rigDidChange(rig)
+        try await Task.sleep(for: .milliseconds(400))
+
+        // Another app moves the document on, and this one, not having heard, removes a block.
+        decoded = try await adoptRunning()
+        rig = decoded.rig
+        let chain = decoded.identity.chains[rig.chains[0].id]?.id ?? ""
+        let gainNode = decoded.identity.engineNodes[gainBlock.id]?.first?["id"]?.string ?? ""
+        let enabled = rig.chains[0].elements.first?.asBlock?.isEnabled ?? true
+        _ = try await watcher.call(PatchRequest(chain: chain, ops: [PatchOp(bypass: enabled, node: gainNode)], tag: "other-app"),
+                                   expecting: PatchResponse.self)
+        try await Task.sleep(for: .milliseconds(100))
+        rig.chains[0].elements.removeLast()
+        session.rigDidChange(rig)
+        try await Task.sleep(for: .milliseconds(900))
+
+        seen.cancel()
+        await watcher.close()
+        let events = await seen.value
+        let tagged = events.flatMap { event -> [EngineParamValue] in
+            if case .params(let values) = event { return values.filter { $0.origin.tag == "gesture:check-streaming" } }
+            return []
+        }
+        let bypassOps = events.filter { event in
+            if case .patched(_, _, let ops, _, let origin) = event {
+                return origin.tag == "gesture:check-streaming" && ops.contains { $0["op"]?.string == "bypass" }
+            }
+            return false
+        }
+        say("pedal      \(tagged.count) tagged ramp value(s), \(bypassOps.count) bypass patch(es), \(conflicts) conflict(s)")
+        if tagged.isEmpty { failures.append("no knob value arrived tagged with its gesture") }
+        if bypassOps.isEmpty { failures.append("the bypass didn't go as a bypass op") }
+        if conflicts != 1 { failures.append("a stale structural edit gave \(conflicts) conflict(s), not 1") }
+        return failures
+    }
+
     @MainActor
     static func main() async {
         let arguments = Array(CommandLine.arguments.dropFirst())
@@ -105,7 +191,15 @@ enum CheckStreaming {
                 say("FAILED: the rig never became audible: \(session.lastFailure?.message ?? "no refusal")")
                 exit(1)
             }
-            let before = try await counters(probe)
+            // The apply's own crossfade is counted when the render thread starts it, which can be after the
+            // generations agree: the drag is measured from once the counters have stopped moving.
+            var before = try await counters(probe)
+            for _ in 1...20 {
+                try await Task.sleep(for: .milliseconds(100))
+                let now = try await counters(probe)
+                if now.transitionsStarted == before.transitionsStarted, now.transitionActive != true { break }
+                before = now
+            }
             say("applied    '\(rig.name)', generation \(before.generation ?? -1), "
                 + "\(before.transitionsStarted ?? 0) rebuild(s) so far")
 
@@ -127,6 +221,9 @@ enum CheckStreaming {
             let stale = (after.paramsStale ?? 0) - (before.paramsStale ?? 0)
             say("drag       \(steps + 1) steps of three knobs: \(ramps) ramps applied, "
                 + "\(rebuilds) rebuild(s), \(stale) stale")
+            if rebuilds != 0, let status = try? await probe.callRaw(PlainRequest("engine.status")) {
+                say("           last transitions: \(String(decoding: (status["status"]?["last_transitions"] ?? .null).data(), as: UTF8.self))")
+            }
 
             // The engine's document has followed the ramps to the final values, which is
             // what a later structural edit is built from.
@@ -155,6 +252,7 @@ enum CheckStreaming {
             say("bypass     \(bypassRebuilds) rebuild(s)" + (bypassRamps ? " (the engine ramps a bypass)" : ""))
 
             var failures: [String] = []
+            failures += try await editThroughThePedal(session: session, host: host, port: port, token: token)
             if rebuilds != 0 { failures.append("the drag rebuilt \(rebuilds) time(s)") }
             if ramps < steps / 2 { failures.append("only \(ramps) ramps reached the engine") }
             if !landed { failures.append("the engine's document did not end at the final values") }

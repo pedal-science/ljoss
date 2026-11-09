@@ -72,17 +72,22 @@ enum DocumentEncoder {
     /// The node's switch: 0 lets the input through, 1 (the engine's default) is silence.
     static let tunerMuteParam = "mute"
 
-    static func encode(_ rig: Rig, tuner: Bool = false, tunerMute: Bool = true) -> EncodeResult {
+    /// `identity` is what the pedal's document said (`DocumentDecoder`): with it, what was decoded
+    /// encodes back to that document exactly, ids, channels and `meta` included, and only an edit
+    /// changes anything (D17, O7). Without it, ids are made from this app's UUIDs, as they always were.
+    static func encode(_ rig: Rig, tuner: Bool = false, tunerMute: Bool = true,
+                       identity: DocumentIdentity? = nil) -> EncodeResult {
         var refusals: [EncodeRefusal] = []
         var chains: [EngineChain] = []
 
         for (index, chain) in rig.chains.enumerated() {
+            var context = Context(identity: identity, chain: identity?.chains[chain.id]?.id ?? chain.id.uuidString)
             chains.append(encode(chain, at: index, tuner: tuner, tunerMute: tunerMute,
-                                 refusals: &refusals))
+                                 context: &context, refusals: &refusals))
         }
 
         let visible = rig.activeChains.map { $0.id }
-        let hidden = rig.chains.filter { !visible.contains($0.id) }.map { $0.id.uuidString }
+        let hidden = rig.chains.filter { !visible.contains($0.id) }.map { identity?.chains[$0.id]?.id ?? $0.id.uuidString }
 
         return EncodeResult(
             document: refusals.isEmpty ? EngineDocument(name: rig.name, chains: chains) : nil,
@@ -92,16 +97,37 @@ enum DocumentEncoder {
 
     // MARK: One chain
 
+    /// What one chain's encoding needs to know about the document it came from.
+    private struct Context {
+        var identity: DocumentIdentity?
+        var chain: String
+
+        func element(_ id: UUID) -> String { identity?.element(id) ?? id.uuidString }
+
+        func node(_ element: String, _ role: String, otherwise: String) -> String {
+            identity?.nodeID(element, role) ?? otherwise
+        }
+
+        func original(_ node: String) -> JSONValue? { identity?.original(chain: chain, node: node) }
+
+        /// The `meta` the document's node had, kept: ljoss writes `template` and `slot` into it and
+        /// leaves the rest as another client wrote it.
+        func meta(_ node: String) -> [String: JSONValue] { original(node)?["meta"]?.object ?? [:] }
+    }
+
     private static func encode(_ chain: SignalChain,
                                at index: Int,
                                tuner: Bool,
                                tunerMute: Bool,
+                               context: inout Context,
                                refusals: inout [EncodeRefusal]) -> EngineChain {
         var nodes: [EngineNode] = []
         var connections: [EngineConnection] = []
 
-        nodes.append(EngineNode(id: "in", type: "nc.input", element: chain.input.id.uuidString))
-        var here = Port(node: "in", index: 0)
+        let inElement = context.element(chain.input.id)
+        let inID = context.node(inElement, "", otherwise: "in")
+        nodes.append(EngineNode(id: inID, type: "nc.input", element: inElement, meta: context.meta(inID)))
+        var here = Port(node: inID, index: 0)
 
         // The tuner, in the one place it belongs: immediately after the input, so everything the
         // input fed now hangs off a node whose output is silence. Everything below is emitted from
@@ -115,7 +141,7 @@ enum DocumentEncoder {
             nodes.append(EngineNode(id: id, type: tunerNodeType, element: tunerElement,
                                     params: tunerMute ? [:] : [tunerMuteParam: .number(0)],
                                     meta: ["ephemeral": .string(tunerMarker)]))
-            connections.append(EngineConnection(from: "in", fromPort: 0, to: id))
+            connections.append(EngineConnection(from: inID, fromPort: 0, to: id))
             here = Port(node: id, index: 0)
         }
 
@@ -124,31 +150,36 @@ enum DocumentEncoder {
                     into: &nodes,
                     connections: &connections,
                     chain: chain.name,
+                    context: context,
                     refusals: &refusals)
+
+        let outElement = context.element(chain.output.id)
 
         // The output fader is a node, not a parameter on `nc.output`: the plan's
         // output *is* the buffer feeding `nc.output`, which another consumer may also
         // read, so a gain on that node would scale a shared buffer in place
         // (docs/ui-integration-plan.md §6, sub-decision 7).
         if let level = IOMapping.outputLevel(of: chain.output), level != 0 {
-            let id = "\(chain.output.id.uuidString)-level"
+            let id = context.node(outElement, "level", otherwise: "\(outElement)-level")
             nodes.append(EngineNode(id: id, type: "nc.gain",
-                                    element: chain.output.id.uuidString,
-                                    params: ["gain_db": .number(level)]))
+                                    element: outElement,
+                                    params: ["gain_db": .number(level)], meta: context.meta(id)))
             connections.append(EngineConnection(from: here.node, fromPort: here.index, to: id))
             here = Port(node: id, index: 0)
         }
 
-        nodes.append(EngineNode(id: "out", type: "nc.output", element: chain.output.id.uuidString))
-        connections.append(EngineConnection(from: here.node, fromPort: here.index, to: "out"))
+        let outID = context.node(outElement, "", otherwise: "out")
+        nodes.append(EngineNode(id: outID, type: "nc.output", element: outElement, meta: context.meta(outID)))
+        connections.append(EngineConnection(from: here.node, fromPort: here.index, to: outID))
 
-        // One chain per device channel, by position. A chain naming a channel the
-        // device does not have is refused by the daemon, naming the chain; the app
-        // pre-flights that against `engine.status` before it sends.
-        return EngineChain(id: chain.id.uuidString,
+        // One chain per device channel, by position, unless the pedal's document said otherwise. A
+        // chain naming a channel the device does not have is refused by the daemon, naming the
+        // chain; the app pre-flights that against `engine.status` before it sends.
+        let said = context.identity?.chains[chain.id]
+        return EngineChain(id: context.chain,
                            name: chain.name,
-                           inputChannel: index,
-                           outputChannel: index,
+                           inputChannel: said?.inputChannel ?? index,
+                           outputChannel: said?.outputChannel ?? index,
                            nodes: nodes,
                            connections: connections)
     }
@@ -160,16 +191,17 @@ enum DocumentEncoder {
                              into nodes: inout [EngineNode],
                              connections: inout [EngineConnection],
                              chain: String,
+                             context: Context,
                              refusals: inout [EncodeRefusal]) -> Port {
         var here = source
         for element in elements {
             switch element {
             case .block(let block):
                 here = emit(block, from: here, into: &nodes, connections: &connections,
-                            chain: chain, refusals: &refusals)
+                            chain: chain, context: context, refusals: &refusals)
             case .parallel(let section):
                 here = emit(section, from: here, into: &nodes, connections: &connections,
-                            chain: chain, refusals: &refusals)
+                            chain: chain, context: context, refusals: &refusals)
             }
         }
         return here
@@ -182,8 +214,15 @@ enum DocumentEncoder {
                              into nodes: inout [EngineNode],
                              connections: inout [EngineConnection],
                              chain: String,
+                             context: Context,
                              refusals: inout [EncodeRefusal]) -> Port {
         let spec = Catalogue.resolve(block.componentID)
+        let element = context.element(block.id)
+
+        if block.componentID.hasPrefix(DocumentDecoder.enginePrefix) {
+            return emitEngineBlock(block, element: element, from: source, into: &nodes,
+                                   connections: &connections, chain: chain, context: context, refusals: &refusals)
+        }
 
         guard let mapping = BlockMappings.mapping(for: block.componentID) else {
             refusals.append(EncodeRefusal(
@@ -196,7 +235,8 @@ enum DocumentEncoder {
 
         var here = source
         for template in mapping.nodes {
-            let id = "\(block.id.uuidString)-\(template.suffix)"
+            let id = context.node(element, template.suffix, otherwise: "\(element)-\(template.suffix)")
+            let original = context.original(id)
             var params = template.fixed
 
             for (engineParam, asset) in template.assets {
@@ -211,6 +251,9 @@ enum DocumentEncoder {
             }
 
             for (sourceParam, route) in template.routes {
+                // A control at its default that the pedal's node never had stays off it: what was
+                // decoded encodes back to the same document.
+                if block.values[sourceParam] == nil, let original, original[route.to] == nil { continue }
                 guard let stored = effectiveValue(sourceParam, of: block, spec: spec) else { continue }
                 switch route.transform.apply(stored) {
                 case .refused(let why):
@@ -225,16 +268,21 @@ enum DocumentEncoder {
                                    + "\(trimmed(range.lowerBound)) to \(trimmed(range.upperBound))"))
                         continue
                     }
-                    params[route.to] = value
+                    params[route.to] = same(value, as: original?[route.to])
                 }
             }
 
+            var meta = context.meta(id)
+            if mapping.fromTemplate {
+                meta["template"] = .string(block.componentID)
+                meta["slot"] = .string(template.suffix)
+            }
             nodes.append(EngineNode(id: id, type: template.type,
-                                    element: block.id.uuidString,
+                                    element: element,
                                     // A bypassed node keeps running and passes its dry
                                     // input, so its state stays warm: dimmed, not off.
                                     bypass: !block.isEnabled,
-                                    params: params))
+                                    params: params, meta: meta))
             connections.append(EngineConnection(from: here.node, fromPort: here.index, to: id))
             here = Port(node: id, index: 0)
         }
@@ -248,6 +296,7 @@ enum DocumentEncoder {
                              into nodes: inout [EngineNode],
                              connections: inout [EngineConnection],
                              chain: String,
+                             context: Context,
                              refusals: inout [EncodeRefusal]) -> Port {
         // Only a Y split is routing. A/B is two mixer gains, a crossover is a
         // Linkwitz-Riley, and a dynamic split reads a detector — all DSP the engine
@@ -260,17 +309,17 @@ enum DocumentEncoder {
             return source
         }
 
-        let element = section.id.uuidString
-        let splitID = "\(element)-split"
-        let mixID = "\(element)-mix"
+        let element = context.element(section.id)
+        let splitID = context.node(element, "split", otherwise: "\(element)-split")
+        let mixID = context.node(element, "mix", otherwise: "\(element)-mix")
         let lanes = section.lanes.count
 
         nodes.append(EngineNode(id: splitID, type: "nc.split", element: element,
-                                params: ["outputs": .number(Double(lanes))]))
+                                params: ["outputs": .number(Double(lanes))], meta: context.meta(splitID)))
         connections.append(EngineConnection(from: source.node, fromPort: source.index, to: splitID))
 
         let mix = EngineNode(id: mixID, type: "nc.mix", element: element,
-                             params: ["inputs": .number(Double(lanes))])
+                             params: ["inputs": .number(Double(lanes))], meta: context.meta(mixID))
 
         for (index, lane) in section.lanes.enumerated() {
             // An empty lane is the dry path — this app's wet/dry split — so it is
@@ -280,13 +329,18 @@ enum DocumentEncoder {
             var here = emit(lane.elements,
                             from: Port(node: splitID, index: index),
                             into: &nodes, connections: &connections,
-                            chain: chain, refusals: &refusals)
+                            chain: chain, context: context, refusals: &refusals)
 
             if let gain = laneGain(lane) {
-                let id = "\(lane.id.uuidString)-gain"
+                let laneElement = context.element(lane.id)
+                let id = context.node(laneElement, "gain", otherwise: "\(laneElement)-gain")
+                var meta = context.meta(id)
+                // Said, for a reader that hasn't ljoss's naming rule (pedal-service.md, "The catalogue").
+                if context.identity != nil { meta["kind"] = .string("lane_gain") }
                 nodes.append(EngineNode(id: id, type: "nc.gain",
-                                        element: lane.id.uuidString,
-                                        params: ["gain": .number(gain)]))
+                                        element: laneElement,
+                                        params: ["gain": same(.number(gain), as: context.original(id)?["gain"])],
+                                        meta: meta))
                 connections.append(EngineConnection(from: here.node, fromPort: here.index, to: id))
                 here = Port(node: id, index: 0)
             }
@@ -312,6 +366,91 @@ enum DocumentEncoder {
         guard lane.level != 0 || lane.isMuted || lane.invertPhase else { return nil }
         let magnitude = lane.isMuted ? 0 : pow(10, lane.level / 20)
         return lane.invertPhase ? -magnitude : magnitude
+    }
+
+    // MARK: Engine blocks
+
+    /// A block the pedal's document has that no template describes, or one made from an engine type in
+    /// the palette: its nodes as they are, with the block's values and bypass written over them.
+    private static func emitEngineBlock(_ block: Block,
+                                        element: String,
+                                        from source: Port,
+                                        into nodes: inout [EngineNode],
+                                        connections: inout [EngineConnection],
+                                        chain: String,
+                                        context: Context,
+                                        refusals: inout [EncodeRefusal]) -> Port {
+        let spec = Catalogue.resolve(block.componentID)
+        var made: [EngineNode] = []
+
+        if let originals = context.identity?.engineNodes[block.id], !originals.isEmpty {
+            for json in originals {
+                guard let id = json["id"]?.string, let type = json["type"]?.string else { continue }
+                let slot = DocumentDecoder.slot(of: json, element: element) ?? id
+                var params: [String: EngineValue] = [:]
+                for (key, value) in json.object ?? [:] where !EngineNode.reservedKeys.contains(key) {
+                    let named = DocumentDecoder.engineKey(key, type: type, slot: slot, nodes: originals.count)
+                    if let changed = block.values[named].flatMap(engineValue) {
+                        params[key] = same(changed, as: value)
+                    } else if let kept = Templates.engineValue(value) {
+                        params[key] = kept
+                    }
+                }
+                // A value set on this block that the node didn't have: a control left at its default
+                // on a node the palette made, then moved.
+                if originals.count == 1 {
+                    for (key, value) in block.values where !key.hasPrefix("engine.") && params[key] == nil {
+                        if let engine = engineValue(value) { params[key] = engine }
+                    }
+                }
+                made.append(EngineNode(id: id, type: type, element: element, bypass: !block.isEnabled,
+                                       params: params, meta: json["meta"]?.object ?? [:]))
+            }
+        } else {
+            let type = String(block.componentID.dropFirst(DocumentDecoder.enginePrefix.count))
+            guard !type.contains("+") else {
+                refusals.append(EncodeRefusal(chain: chain, subject: spec.name,
+                                              message: "is several engine nodes this app can't make again"))
+                return source
+            }
+            var params: [String: EngineValue] = [:]
+            for (key, value) in block.values where !key.hasPrefix("engine.") {
+                if let engine = engineValue(value) { params[key] = engine }
+            }
+            for (param, kind) in DocumentDecoder.fileParams(type) {
+                guard case .option(let file)? = block.values[kind.valueKey], !file.isEmpty else {
+                    refusals.append(EncodeRefusal(chain: chain, subject: spec.name,
+                                                  message: "needs an \(kind.noun) chosen from the device's library"))
+                    continue
+                }
+                params[param] = .string(file)
+            }
+            made.append(EngineNode(id: element, type: type, element: element, bypass: !block.isEnabled, params: params))
+        }
+
+        var here = source
+        for node in made {
+            nodes.append(node)
+            connections.append(EngineConnection(from: here.node, fromPort: here.index, to: node.id))
+            here = Port(node: node.id, index: 0)
+        }
+        return here
+    }
+
+    private static func engineValue(_ value: ParamValue) -> EngineValue? {
+        switch value {
+        case .number(let n): .number(n)
+        case .option(let s): .string(s)
+        case .flag(let b): .flag(b)
+        }
+    }
+
+    /// The document's own value when the new one is the same number to within rounding: a knob read
+    /// back through its transform (4.8 → 7 → 4.800000000000001) must not count as a change.
+    private static func same(_ value: EngineValue, as original: JSONValue?) -> EngineValue {
+        guard case .number(let new) = value, let old = original?.double,
+              abs(new - old) <= 1e-9 * max(1, abs(old)) else { return value }
+        return .number(old)
     }
 
     // MARK: Reading a block's values

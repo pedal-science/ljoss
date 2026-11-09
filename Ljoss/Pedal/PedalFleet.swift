@@ -22,6 +22,7 @@ final class PedalFleet {
             guard selectedID != oldValue else { return }
             UserDefaults.standard.set(selectedID, forKey: Self.selectedKey)
             for session in sessions.values { session.isShown = session.id == selectedID }
+            installBlocks()
         }
     }
 
@@ -87,8 +88,21 @@ final class PedalFleet {
     private func open(_ record: KnownPedal, token: String) {
         let session = PedalSession(record: record, token: token)
         session.onInfo = { [weak self] info in self?.remember(info, host: session.record.host) }
+        session.onBlocks = { [weak self, weak session] in
+            guard let self, let session, session.id == self.selectedID else { return }
+            self.installBlocks()
+        }
         sessions[record.id] = session
         session.start()
+    }
+
+    /// The selected pedal's blocks become the palette's, the inspector's and the encoder's (`ActiveBlocks`).
+    private func installBlocks() {
+        if let pedal = selected, !pedal.templates.isEmpty || !pedal.schema.isEmpty {
+            ActiveBlocks.shared.install(templates: pedal.templates, schema: pedal.schema)
+        } else {
+            ActiveBlocks.shared.clear()
+        }
     }
 
     private func remember(_ info: PedalInfo, host: String) {

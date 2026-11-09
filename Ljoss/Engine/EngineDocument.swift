@@ -181,3 +181,64 @@ struct EngineDocument: Hashable, Sendable, Encodable {
         String(decoding: try jsonData(pretty: pretty), as: UTF8.self)
     }
 }
+
+// MARK: - Reading one back
+
+extension EngineDocument {
+    /// The pedal's document as this type, so an edit can be compared with what the pedal holds
+    /// (D17, O7). Keys the engine reserves are read as such; every other key of a node is a parameter.
+    /// Nil for something that isn't a document. A one-chain document with its graph at the top level is
+    /// read as one chain.
+    init?(json: JSONValue) {
+        guard let object = json.object else { return nil }
+        let chains = object["chains"]?.array ?? (object["nodes"] != nil ? [json] : [])
+        self.name = object["name"]?.string ?? ""
+        self.chains = chains.enumerated().map { index, chain in
+            EngineChain(
+                id: chain["id"]?.string ?? "chain-\(index)",
+                name: chain["name"]?.string ?? "",
+                inputChannel: chain["input_channel"]?.int ?? index,
+                outputChannel: chain["output_channel"]?.int ?? index,
+                nodes: (chain["nodes"]?.array ?? []).compactMap(EngineNode.init(json:)),
+                connections: (chain["connections"]?.array ?? []).compactMap { c in
+                    guard let from = c["from"]?.string, let to = c["to"]?.string else { return nil }
+                    return EngineConnection(from: from, fromPort: c["from_port"]?.int ?? 0,
+                                            to: to, toPort: c["to_port"]?.int ?? 0)
+                })
+        }
+    }
+
+    /// The same document with each chain's nodes in id order and its connections sorted: two
+    /// documents that differ only in the order they were written compare equal.
+    var normalized: EngineDocument {
+        var copy = self
+        for i in copy.chains.indices {
+            copy.chains[i].nodes.sort { $0.id < $1.id }
+            copy.chains[i].connections.sort {
+                ($0.from, $0.fromPort, $0.to, $0.toPort) < ($1.from, $1.fromPort, $1.to, $1.toPort)
+            }
+        }
+        return copy
+    }
+
+    /// As JSON, for holding beside the pedal's.
+    var json: JSONValue { (try? jsonData()).flatMap(JSONValue.parse) ?? .null }
+}
+
+extension EngineNode {
+    init?(json: JSONValue) {
+        guard let object = json.object, let id = object["id"]?.string, let type = object["type"]?.string else { return nil }
+        var params: [String: EngineValue] = [:]
+        for (key, value) in object where !Self.reservedKeys.contains(key) {
+            switch value {
+            case .number(let n): params[key] = .number(n)
+            case .string(let s): params[key] = .string(s)
+            case .bool(let b): params[key] = .flag(b)
+            default: break
+            }
+        }
+        self.init(id: id, type: type, element: object["element"]?.string ?? "",
+                  bypass: object["bypass"]?.bool ?? false, params: params,
+                  meta: object["meta"]?.object ?? [:])
+    }
+}

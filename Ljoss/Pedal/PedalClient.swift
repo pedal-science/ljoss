@@ -77,6 +77,20 @@ struct PedalClient: Sendable {
     /// `GET /pedal`: who this is. The first thing asked of any pedal, and the token's test.
     func info() async throws -> PedalInfo { try await get("/pedal", as: PedalInfo.self) }
 
+    /// A command: `method` on `path` with a JSON body, answered with JSON (or nothing).
+    @discardableResult
+    func send(_ method: String, _ path: String, body: JSONValue? = nil) async throws -> JSONValue? {
+        let data = try await send(try request(path, method: method, body: body.map { $0.data() }))
+        return data.isEmpty ? nil : JSONValue.parse(data)
+    }
+
+    /// A path with a rig's name in it, the name percent-encoded as one segment.
+    static func rigPath(_ name: String, _ suffix: String = "") -> String {
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove("/")
+        return "/library/rigs/" + (name.addingPercentEncoding(withAllowedCharacters: allowed) ?? name) + suffix
+    }
+
     private func send(_ request: URLRequest) async throws -> Data {
         let data: Data
         let response: URLResponse

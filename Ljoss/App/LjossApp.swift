@@ -117,6 +117,7 @@ struct LjossApp: App {
         .commands {
             ExportRigCommands(controller: exporter, library: library)
             AboutCommands()
+            if !isDemo { PedalCommands(fleet: fleet) }
         }
         #endif
     }

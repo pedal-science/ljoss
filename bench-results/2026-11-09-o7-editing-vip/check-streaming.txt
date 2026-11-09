@@ -1,0 +1,7 @@
+applied    'Streaming', generation 30, 22 rebuild(s) so far
+drag       201 steps of three knobs: 740 ramps applied, 0 rebuild(s), 0 stale
+engine     gain_db 0.0, gain1 6.0, mix 0.6
+bypass     0 rebuild(s) (the engine ramps a bypass)
+pedal      the running document decodes and encodes back to itself
+pedal      16 tagged ramp value(s), 1 bypass patch(es), 1 conflict(s)
+OK

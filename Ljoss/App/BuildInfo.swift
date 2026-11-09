@@ -32,3 +32,24 @@ struct AboutCommands: Commands {
 }
 
 #endif
+
+#if os(macOS)
+
+/// **Edit > Undo / Redo**, ⌘Z and ⇧⌘Z: the pedal's own history, which steps back through the latest
+/// edits to the running rig whoever made them (D17, O7). Disabled with nothing to undo or no pedal.
+struct PedalCommands: Commands {
+    let fleet: PedalFleet
+
+    var body: some Commands {
+        CommandGroup(replacing: .undoRedo) {
+            Button("Undo") { Task { await fleet.selected?.undo() } }
+                .keyboardShortcut("z")
+                .disabled(!(fleet.selected?.canUndo ?? false))
+            Button("Redo") { Task { await fleet.selected?.redo() } }
+                .keyboardShortcut("z", modifiers: [.command, .shift])
+                .disabled(!(fleet.selected?.canRedo ?? false))
+        }
+    }
+}
+
+#endif

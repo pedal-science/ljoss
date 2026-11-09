@@ -187,6 +187,10 @@ struct BlockNodeView: View {
             }
             .onDisappear { editor.registry.removeElement(block.id) }
             .onTapGesture { editor.selection = .block(block.id) }
+            .accessibilityAction { editor.selection = .block(block.id) }
+            .accessibilityAction(named: Text(block.isEnabled ? "Bypass" : "Enable")) {
+                editor.toggleEnabled(blockID: block.id)
+            }
             .contextMenu {
                 Button {
                     editor.toggleEnabled(blockID: block.id)

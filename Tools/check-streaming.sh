@@ -35,7 +35,20 @@ sources=(
   "$root"/Ljoss/Engine/EngineEdits.swift
   "$root"/Ljoss/Engine/EngineClient.swift
   "$root"/Ljoss/Engine/EngineSettings.swift
+  "$root"/Ljoss/Engine/LocalEnginePlan.swift
+  "$root"/Ljoss/Store/AppDirectories.swift
+  "$root"/Ljoss/Assets/AssetEntry.swift
+  "$root"/Ljoss/Engine/EngineLevels.swift
+  "$root"/Ljoss/Engine/TunerModel.swift
+  "$root"/Ljoss/Engine/TunerReading.swift
+  "$root"/Ljoss/Engine/EngineCost.swift
   "$root"/Ljoss/Engine/EngineSession.swift
+  "$root"/Ljoss/Engine/EngineEvents.swift
+  "$root"/Ljoss/Engine/DocumentDecoder.swift
+  "$root"/Ljoss/Catalogue/Templates.swift
+  "$root"/Ljoss/Pedal/SSEParser.swift
+  "$root"/Ljoss/Pedal/PedalProtocol.swift
+  "$root"/Ljoss/Pedal/PedalClient.swift
   "$root"/Tools/TestRigs.swift
   "$root"/Tools/CheckStreaming.swift
 )

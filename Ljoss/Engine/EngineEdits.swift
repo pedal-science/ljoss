@@ -16,10 +16,11 @@ import Foundation
 // tone knob reaches the tone stack through a transform, and a block's bypass is on
 // every node it lowers to. Whatever this cannot show to be a ramp is structural.
 //
-// A bypass goes as the whole document too, and still doesn't rebuild: an engine with
-// `bypass_ramp` compares the document node by node, sees that only the flag moved, and
-// crossfades the block in the plan it is playing. Sending it as a patch op instead would
-// save bytes, not work.
+// A bypass goes as a `bypass` patch op (D17, O7): the engine crossfades the block in the plan it
+// is playing, and the other apps see a patch rather than a new document.
+//
+// Nodes are compared by id and connections as a set, not by position: the pedal's document may
+// have been written by rigpa, in its own order, and the order of a graph is not part of it.
 //
 // No SwiftUI and no Network here: this file is in the source list of
 // `Tests/run-model-tests.sh`.
@@ -100,6 +101,8 @@ enum DocumentChange: Hashable, Sendable {
     case none
     /// Only parameters the engine ramps differ.
     case ramps([ParamEdit])
+    /// Only bypass flags differ: one `bypass` op per node, by chain.
+    case bypass([BypassEdit])
     /// Anything else. The whole document goes.
     case structural
 }
@@ -117,16 +120,21 @@ enum EngineEdits {
         guard old.name == new.name, old.chains.count == new.chains.count else { return .structural }
 
         var edits: [ParamEdit] = []
+        var bypasses: [BypassEdit] = []
         for (was, now) in zip(old.chains, new.chains) {
             guard was.id == now.id, was.name == now.name,
                   was.inputChannel == now.inputChannel, was.outputChannel == now.outputChannel,
-                  was.connections == now.connections,
+                  Set(was.connections) == Set(now.connections),
                   was.nodes.count == now.nodes.count else { return .structural }
+            let before = Dictionary(was.nodes.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
 
-            for (before, after) in zip(was.nodes, now.nodes) {
-                guard before.id == after.id, before.type == after.type,
-                      before.element == after.element, before.bypass == after.bypass,
+            for after in now.nodes {
+                guard let before = before[after.id], before.type == after.type,
+                      before.element == after.element, before.meta == after.meta,
                       Set(before.params.keys) == Set(after.params.keys) else { return .structural }
+                if before.bypass != after.bypass {
+                    bypasses.append(BypassEdit(chain: now.id, node: after.id, bypass: after.bypass))
+                }
 
                 for param in after.params.keys.sorted() where before.params[param] != after.params[param] {
                     guard case .number(let value)? = after.params[param],
@@ -139,7 +147,12 @@ enum EngineEdits {
                 }
             }
         }
-        return edits.isEmpty ? .none : .ramps(edits)
+        switch (edits.isEmpty, bypasses.isEmpty) {
+        case (true, true): return .none
+        case (false, true): return .ramps(edits)
+        case (true, false): return .bypass(bypasses)
+        case (false, false): return .structural
+        }
     }
 
     /// How a `set_param` has to name a node for the engine to ramp it.
@@ -155,6 +168,26 @@ enum EngineEdits {
         guard catalogue.isMacro(node.type) else { return .node(node.id) }
         let macros = chain.nodes.filter { $0.element == node.element && catalogue.isMacro($0.type) }
         return macros.count == 1 ? .element(node.element) : nil
+    }
+}
+
+/// One node's bypass flag moving.
+struct BypassEdit: Hashable, Sendable {
+    var chain: String
+    var node: String
+    var bypass: Bool
+}
+
+extension Array where Element == BypassEdit {
+    /// One `rig.patch` per chain.
+    var requests: [PatchRequest] {
+        var order: [String] = []
+        var ops: [String: [PatchOp]] = [:]
+        for edit in self {
+            if ops[edit.chain] == nil { order.append(edit.chain) }
+            ops[edit.chain, default: []].append(PatchOp(bypass: edit.bypass, node: edit.node))
+        }
+        return order.map { PatchRequest(chain: $0, ops: ops[$0] ?? []) }
     }
 }
 
@@ -203,6 +236,8 @@ struct PatchBatch: Hashable, Sendable {
     var edits: [ParamEdit]
 
     var request: PatchRequest { PatchRequest(chain: chain, ops: edits.map(\.op)) }
+
+    func request(tag: String?) -> PatchRequest { PatchRequest(chain: chain, ops: edits.map(\.op), tag: tag) }
 }
 
 // MARK: - How often

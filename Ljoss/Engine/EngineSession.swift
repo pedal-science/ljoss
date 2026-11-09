@@ -93,10 +93,29 @@ final class EngineSession {
 
     /// What the session hears from the engine, for whoever shows the pedal (`PedalSession`).
     enum News {
-        /// The running document as `rig.get` read it: on connecting, and after a `resync`.
+        /// The running document as `rig.get` read it: on connecting, after a `resync`, and after a
+        /// conflict.
         case rig(JSONValue, seq: Int?)
         case event(EngineEvent)
+        /// This app's own edit landed, and this is the document the pedal now holds. Not echoed back
+        /// by the engine (the subscription leaves this connection's events out).
+        case sent(EngineDocument, seq: Int?)
+        /// A structural edit was refused because the pedal's document had moved on (`if_seq`). Its
+        /// document is read again and arrives as `.rig`.
+        case conflict
+        /// The engine's schema, for the palette (`ActiveBlocks`).
+        case schema([SchemaNode])
     }
+
+    /// The pedal's document's ids, kept so an edit encodes back to the same document (D17, O7).
+    @ObservationIgnored private(set) var identity: DocumentIdentity?
+
+    /// The document sequence this app last saw: from the engine's replies and from what the pedal
+    /// says. A structural edit carries it as `if_seq`.
+    @ObservationIgnored private(set) var knownSeq: Int?
+
+    /// The tag an edit carries now (`gesture:<uuid>`), so the pedal makes one gesture one undo step.
+    @ObservationIgnored var tagProvider: (() -> String?)?
 
     /// Told every `News`, in order, on the main actor.
     @ObservationIgnored var listener: ((News) -> Void)?
@@ -137,8 +156,35 @@ final class EngineSession {
     /// diffed against, and an encode with the node compared against a baseline without it would
     /// make every edit structural and kill the ramp path.
     private func encode(_ rig: Rig) -> EncodeResult {
-        DocumentEncoder.encode(rig, tuner: tunerVisible, tunerMute: tunerMuted)
+        DocumentEncoder.encode(rig, tuner: tunerVisible, tunerMute: tunerMuted, identity: identity)
     }
+
+    /// What the pedal is playing, as it said (D17, O7): the document edits are compared against, the
+    /// rig they start from, and the ids they keep. Taken only while nothing of this app's is waiting or
+    /// on its way; a change of its own that lands later is compared with what it was made against, and
+    /// a structural one is refused if the pedal moved on meanwhile (`if_seq`).
+    func adopt(rig: Rig, identity: DocumentIdentity, document: EngineDocument?, seq: Int?) {
+        if let seq { knownSeq = max(knownSeq ?? seq, seq) }
+        guard applying == 0, debounce == nil, sender == nil, pending.isEmpty else { return }
+        self.identity = identity
+        latest = rig
+        if let document { baseline = document }
+        if refusals.isEmpty == false { refusals = [] }
+    }
+
+    /// The pedal's document can't be edited: nothing is compared with it, and nothing is sent.
+    func forgetDocument() {
+        identity = nil
+        latest = nil
+        baseline = nil
+    }
+
+    private func noteSeq(_ seq: Int?) {
+        guard let seq else { return }
+        knownSeq = max(knownSeq ?? seq, seq)
+    }
+
+    private var tag: String? { tagProvider?() }
     @ObservationIgnored private var poller: Task<Void, Never>?
     @ObservationIgnored private var latest: Rig?
 
@@ -229,10 +275,11 @@ final class EngineSession {
                                              expecting: AssetsResponse.self)) ?? AssetsResponse()
             // What the engine ramps. A device that does not say gets every edit as a whole
             // document: slower to hear and a rebuild each time, but never wrong.
-            if hello?.has("schema") == true, hello?.has("smooth_params") == true,
+            if hello?.has("schema") == true,
                let schema = try? await client.call(PlainRequest("engine.schema"),
                                                    expecting: SchemaResponse.self) {
-                catalogue = EngineCatalogue(schema: schema)
+                if hello?.has("smooth_params") == true { catalogue = EngineCatalogue(schema: schema) }
+                listener?(.schema(schema.nodes ?? []))
             }
             startPolling()
             // The meters, only if this engine says it measures levels: an older one is not a
@@ -429,11 +476,51 @@ final class EngineSession {
     /// document, once the rig has been still for `applyDebounce`.
     private func route(_ encoded: EncodeResult) {
         guard connection.isOnline else { return }
+        if debounce == nil, applying == 0, let bypasses = bypasses(to: encoded) {
+            sendBypasses(bypasses, reaching: encoded.document)
+            return
+        }
         if debounce == nil, applying == 0, let edits = ramps(to: encoded) {
             queue(edits, reaching: encoded.document)
             return
         }
         scheduleDocument(encoded.document)
+    }
+
+    /// The bypass ops that take the engine from `baseline` to this rig, when a flag is all that moved.
+    private func bypasses(to encoded: EncodeResult) -> [BypassEdit]? {
+        guard let baseline, let document = encoded.document, encoded.hiddenChainIDs == baselineHidden,
+              case .bypass(let edits) = EngineEdits.change(from: baseline, to: document,
+                                                            catalogue: catalogue ?? EngineCatalogue(rampable: [:], macros: []))
+        else { return nil }
+        return edits
+    }
+
+    /// A bypass as `bypass` ops (D17, O7), one patch per chain. A refusal puts the two back in step
+    /// with the whole document.
+    private func sendBypasses(_ edits: [BypassEdit], reaching document: EngineDocument?) {
+        guard let client, let document else { return }
+        baseline = document
+        let tag = self.tag
+        applying += 1
+        Task { [weak self] in
+            defer { self?.applying -= 1 }
+            do {
+                for request in edits.requests {
+                    var tagged = request
+                    tagged.tag = tag
+                    let reply = try await client.call(tagged, expecting: PatchResponse.self)
+                    self?.noteSeq(reply.seq)
+                }
+                guard let self, self.client === client else { return }
+                self.listener?(.sent(document, seq: self.knownSeq))
+            } catch let failure as EngineFailure {
+                self?.lastFailure = failure
+                self?.resynchronise()
+            } catch {
+                self?.lost(self?.describe(error) ?? "", on: client)
+            }
+        }
     }
 
     /// The ramps that take the engine from `baseline` to this rig: empty when nothing
@@ -445,7 +532,7 @@ final class EngineSession {
         switch EngineEdits.change(from: baseline, to: document, catalogue: catalogue) {
         case .none: return []
         case .ramps(let edits): return edits
-        case .structural: return nil
+        case .bypass, .structural: return nil
         }
     }
 
@@ -485,10 +572,13 @@ final class EngineSession {
             pending.removeAll()
             return
         }
+        let tag = self.tag
         for batch in pending.take() {
             gate.sent(at: .now)
             do {
-                let reply = try await client.call(batch.request, expecting: PatchResponse.self)
+                let reply = try await client.call(batch.request(tag: tag), expecting: PatchResponse.self)
+                noteSeq(reply.seq)
+                if let baseline { listener?(.sent(baseline, seq: knownSeq)) }
                 if reply.kind == "structural" {
                     // The engine rebuilt for a parameter the schema says ramps. Streaming it
                     // would be a rebuild at every step, so it goes back to whole documents.
@@ -543,6 +633,10 @@ final class EngineSession {
         // The rig may have come back within reach of ramps while it waited: a toggle
         // turned off again costs nothing.
         let encoded = encode(latest)
+        if let bypasses = bypasses(to: encoded) {
+            sendBypasses(bypasses, reaching: encoded.document)
+            return
+        }
         if let edits = ramps(to: encoded) {
             queue(edits, reaching: encoded.document)
             return
@@ -636,10 +730,16 @@ final class EngineSession {
             await sendPending(using: client)
             guard connection.isOnline else { return }
 
-            _ = try await client.call(ApplyRequest(document: document), expecting: ApplyResponse.self)
+            // Against what the pedal said it was playing: if another app changed it meanwhile, this is
+            // refused as `conflict` and the pedal's own document is read again (D17's default).
+            let applied = try await client.call(ApplyRequest(document: document, tag: tag,
+                                                             ifSeq: identity == nil ? nil : knownSeq),
+                                                expecting: ApplyResponse.self)
+            noteSeq(applied.seq)
             lastFailure = nil
             baseline = document
             baselineHidden = result.hiddenChainIDs
+            if identity != nil { listener?(.sent(document, seq: knownSeq)) }
 
             // A hidden chain is sent and then muted, visibly: `layout` is a viewing
             // preference, and a layout tap that silently changed what is audible is
@@ -654,6 +754,12 @@ final class EngineSession {
         } catch let failure as EngineFailure {
             // A refusal is a normal answer: the connection stays open and the running
             // plan is untouched.
+            if failure.code == "conflict" {
+                baseline = nil
+                listener?(.conflict)
+                await readRig(using: client)
+                return
+            }
             lastFailure = failure
         } catch {
             lost(describe(error), on: client)
@@ -718,7 +824,7 @@ final class EngineSession {
                              param: DocumentEncoder.tunerMuteParam,
                              value: muted ? 1 : 0)
             do {
-                let reply = try await client.call(PatchRequest(chain: chain.id.uuidString, ops: [op]),
+                let reply = try await client.call(PatchRequest(chain: identity?.chains[chain.id]?.id ?? chain.id.uuidString, ops: [op]),
                                                   expecting: PatchResponse.self)
                 // A `structural` answer means the engine rebuilt instead of ramping -- it still
                 // moved the switch, so there is nothing to undo, but the reading restarts.

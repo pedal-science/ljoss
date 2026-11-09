@@ -106,7 +106,7 @@ func testDecoderShowsRawNodesAsEngineBlocks() {
     let blocks = decoded.rig.chains.first?.elements.compactMap(\.asBlock) ?? []
     check(blocks.map(\.componentID) == ["engine:nc.gain", "engine:nc.nam+fx.amp.tonestack", "engine:fx.amp.tonestack"],
           "raw: blocks with no template, and one whose nodes don't fit its template, are engine blocks")
-    check(blocks.first?.isEnabled == false && blocks.first?.values["g1.gain_db"] == .number(24),
+    check(blocks.first?.isEnabled == false && blocks.first?.values["gain_db"] == .number(24),
           "raw: an engine block's bypass and its parameters")
     check(blocks.dropFirst().first?.values["engine.model"] == .option("Orange/V30"), "raw: the model it names")
     check(Catalogue.resolve(blocks[1].componentID).name == "NAM + Tone Stack", "raw: named by its node types")
@@ -194,4 +194,97 @@ func testChangesAreSaidAsRigpaSaysThem() {
                                      chain: "c", origin: EngineOrigin(client: "rigpa"), in: doc,
                                      templates: templates, titles: titles)
     check(bypass == "Rigpa → Black Panel Clean off", "change text: a bypass patch")
+}
+
+// MARK: - Encoding back (O7)
+
+func testEncodingFromTheTemplatesRoundTrips() {
+    guard let templates = pedalTemplates else { print("  skip  templates: no pedal.project beside ljoss"); return }
+    ActiveBlocks.shared.install(templates: templates, schema: [])
+    defer { ActiveBlocks.shared.clear() }
+
+    check(Catalogue.offered.map(\.id) == templates.map(\.id), "templates: the palette is the pedal's blocks, in its order")
+    let amp = Catalogue.resolve("amp.cleanblack")
+    check(amp.params.map(\.id) == ["bass", "mid", "treble"],
+          "templates: a block's knobs are its controls, and interface-only knobs are gone")
+    check(BlockMappings.mapping(for: "amp.britplexi")?.fromTemplate == true
+          && BlockMappings.mapping(for: "drive.green") == nil,
+          "templates: a block the pedal doesn't offer has no mapping while it is active")
+
+    // Every transform both ways, at the knob's grid points and at the engine's range.
+    for template in templates {
+        for control in template.controls where control.kind == "continuous" {
+            let mapping = Templates.transform(control.transform)
+            for knob in stride(from: control.min ?? 0, through: control.max ?? 10, by: max(((control.max ?? 10) - (control.min ?? 0)) / 10, 1e-9)) {
+                guard case .value(let engine) = mapping.apply(.number(knob)),
+                      let back = mapping.invert(engine)?.doubleValue else {
+                    check(false, "templates: \(template.id).\(control.id) at \(knob) both ways"); continue
+                }
+                if abs(back - knob) > 1e-9 { check(false, "templates: \(template.id).\(control.id) at \(knob) comes back \(back)") }
+                if let range = control.engineRange, range.count == 2, case .number(let n) = engine,
+                   n < range[0] - 1e-9 || n > range[1] + 1e-9 {
+                    check(false, "templates: \(template.id).\(control.id) at \(knob) is \(n), outside \(range)")
+                }
+            }
+        }
+    }
+    check(true, "templates: every continuous control, both ways, at its grid points and inside the engine's range")
+
+    var cut = Block(componentID: "eq.lowcut", values: ["slope": .option("24 dB")])
+    cut.isEnabled = false
+    let ampBlock = Block(componentID: "amp.cleanblack", values: ["bass": .number(7), "engine.model": .option("F/Twin")])
+    let rig = Rig(name: "T", chains: [SignalChain(name: "Guitar", source: .guitar,
+                                                  elements: [.block(ampBlock), .block(cut)])],
+                  createdAt: Date(), modifiedAt: Date())
+    guard let document = DocumentEncoder.encode(rig).document else { check(false, "templates: encodes"); return }
+    let nodes = document.chains[0].nodes
+    check(nodes.filter { $0.element == ampBlock.id.uuidString }.map { $0.meta["slot"]?.string } == ["nam", "tone"]
+          && nodes.allSatisfy { $0.type.hasPrefix("nc.input") || $0.type.hasPrefix("nc.output") || $0.meta["template"] != nil },
+          "encoder: every node of a template block says its template and slot")
+
+    let decoded = DocumentDecoder.decode(document.json, templates: templates)
+    check(decoded.rig.chains[0].elements == rig.chains[0].elements, "encoder: what it wrote decodes back to the rig")
+    let again = DocumentEncoder.encode(decoded.rig, identity: decoded.identity).document
+    check(again?.normalized == document.normalized, "encoder: and that encodes back to the same document, ids and all")
+
+    // An edit to one knob is one ramp, not a new document.
+    var moved = decoded.rig
+    moved.mutateBlock(id: ampBlock.id) { $0.values["bass"] = .number(8) }
+    let catalogue = EngineCatalogue(rampable: ["fx.amp.tonestack": ["bass", "mid", "treble"]], macros: ["fx.amp.tonestack"])
+    if let after = DocumentEncoder.encode(moved, identity: decoded.identity).document,
+       case .ramps(let edits) = EngineEdits.change(from: document, to: after, catalogue: catalogue) {
+        check(edits.count == 1 && edits[0].param == "bass", "encoder: a knob moved on a decoded rig is one ramp")
+    } else {
+        check(false, "encoder: a knob moved on a decoded rig is one ramp")
+    }
+}
+
+func testEncodingRigpasNodesRoundTrips() {
+    // vip's Bob, as rigpa and an older ljoss left it: no meta, ids that aren't UUIDs, a node order of its own.
+    let original = json("""
+    {"name": "Bob", "chains": [{"id": "8326DAFA-6C73-42C9-9628-5D30B3B854CE", "name": "Guitar", "input_channel": 0, "output_channel": 0,
+      "nodes": [{"id": "out", "type": "nc.output", "element": "out"}, {"id": "in", "type": "nc.input", "element": "in"},
+        {"id": "g1", "type": "nc.gain", "element": "g1", "gain_db": 24, "bypass": true, "meta": {"note": "rigpa"}},
+        {"id": "E-nam", "type": "nc.nam", "element": "E", "model": "Orange/V30"},
+        {"id": "E-tone", "type": "fx.amp.tonestack", "element": "E", "bass": 17.331, "mid_freq": 800.69}],
+      "connections": [{"from": "in", "to": "g1"}, {"from": "g1", "to": "E-nam"}, {"from": "E-nam", "to": "E-tone"},
+        {"from": "E-tone", "to": "out"}]}]}
+    """)
+    let decoded = DocumentDecoder.decode(original, templates: pedalTemplates ?? [])
+    let again = DocumentEncoder.encode(decoded.rig, identity: decoded.identity).document
+    check(again?.normalized == EngineDocument(json: original)?.normalized,
+          "encoder: rigpa's nodes encode back as they were, meta and ids kept")
+
+    var off = decoded.rig
+    if case .block(var gain) = off.chains[0].elements[0] {
+        gain.isEnabled = true
+        off.chains[0].elements[0] = .block(gain)
+    }
+    if let before = EngineDocument(json: original), let after = DocumentEncoder.encode(off, identity: decoded.identity).document,
+       case .bypass(let edits) = EngineEdits.change(from: before, to: after, catalogue: EngineCatalogue(rampable: [:], macros: [])) {
+        check(edits == [BypassEdit(chain: "8326DAFA-6C73-42C9-9628-5D30B3B854CE", node: "g1", bypass: false)],
+              "encoder: switching an engine block on is one bypass op on its node")
+    } else {
+        check(false, "encoder: switching an engine block on is one bypass op on its node")
+    }
 }

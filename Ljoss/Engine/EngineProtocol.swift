@@ -96,6 +96,23 @@ struct ApplyRequest: EngineRequest {
     var id: String = ""
     let method = "rig.apply"
     var document: EngineDocument
+    /// Comes back in the `origin` of what this causes: `gesture:<uuid>` groups one gesture's edits
+    /// into one undo step on the pedal (D17).
+    var tag: String?
+    /// The document sequence this edit was made against. If the pedal has moved on, it is refused as
+    /// `conflict` and nothing changes.
+    var ifSeq: Int?
+
+    init(document: EngineDocument, tag: String? = nil, ifSeq: Int? = nil) {
+        self.document = document
+        self.tag = tag
+        self.ifSeq = ifSeq
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, method, document, tag
+        case ifSeq = "if_seq"
+    }
 }
 
 struct MuteRequest: EngineRequest {
@@ -116,6 +133,13 @@ struct PatchRequest: EngineRequest {
     /// every chain, hidden ones included, so which one a patch is for is never a guess.
     var chain: String
     var ops: [PatchOp]
+    var tag: String?
+
+    init(chain: String, ops: [PatchOp], tag: String? = nil) {
+        self.chain = chain
+        self.ops = ops
+        self.tag = tag
+    }
 }
 
 /// `rig.cost`: what a rig would cost on this device *before* anyone plays it, and whether
@@ -154,19 +178,39 @@ struct PatchOp: Encodable, Sendable, Hashable {
     var target: ParamTarget
     var param: String
     var value: Double
+    /// Set for a `bypass` op instead of a `set_param`.
+    var bypass: Bool?
 
-    private enum CodingKeys: String, CodingKey { case op, node, element, param, value }
+    init(target: ParamTarget, param: String, value: Double) {
+        self.target = target
+        self.param = param
+        self.value = value
+    }
+
+    /// `{"op": "bypass", "node": …, "bypass": …}`: the block keeps running and passes its dry input.
+    init(bypass: Bool, node: String) {
+        self.target = .node(node)
+        self.param = ""
+        self.value = 0
+        self.bypass = bypass
+    }
+
+    private enum CodingKeys: String, CodingKey { case op, node, element, param, value, bypass }
 
     /// Exactly one of `node` and `element`: the engine refuses an op that gives both.
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode("set_param", forKey: .op)
+        try container.encode(bypass == nil ? "set_param" : "bypass", forKey: .op)
         switch target {
         case .node(let id): try container.encode(id, forKey: .node)
         case .element(let element): try container.encode(element, forKey: .element)
         }
-        try container.encode(param, forKey: .param)
-        try container.encode(value, forKey: .value)
+        if let bypass {
+            try container.encode(bypass, forKey: .bypass)
+        } else {
+            try container.encode(param, forKey: .param)
+            try container.encode(value, forKey: .value)
+        }
     }
 }
 
@@ -652,6 +696,8 @@ struct AssetsResponse: Decodable, Sendable {
 struct ApplyResponse: Decodable, Sendable {
     var name: String?
     var generation: Int?
+    /// The document sequence after it (namchain docs/daemon.md, "Every request that changes the document").
+    var seq: Int?
 }
 
 /// `rig.patch` says which path it took: `smooth` was ramped inside the node, and
@@ -661,6 +707,7 @@ struct PatchResponse: Decodable, Sendable {
     var applied: Int?
     var chain: String?
     var generation: Int?
+    var seq: Int?
 }
 
 /// `engine.schema`, reduced to what deciding how to send an edit needs: which types
@@ -675,11 +722,36 @@ struct SchemaNode: Decodable, Sendable {
     /// `primitive` or `macro`.
     var kind: String?
     var params: [SchemaParam]?
+    /// What the palette shows (D17, O7: the pedal's palette is its templates plus these).
+    var name: String?
+    var category: String?
+    var flags: Flags?
+
+    struct Flags: Decodable, Sendable {
+        var inPalette: Bool?
+        var bypassable: Bool?
+    }
 }
 
 struct SchemaParam: Decodable, Sendable {
     var id: String
     var rampable: Bool?
+    var name: String?
+    /// `number`, `option`, `bool` or `string`.
+    var kind: String?
+    var min: Double?
+    var max: Double?
+    var `default`: JSONValue?
+    var unit: String?
+    var hidden: Bool?
+    var options: [Option]?
+    /// A library the value is chosen from (`models`, `irs`): a file, not a knob.
+    var optionsFrom: String?
+
+    struct Option: Decodable, Sendable {
+        var value: JSONValue?
+        var label: String?
+    }
 }
 
 /// Nothing to read, but the envelope still has to be checked.

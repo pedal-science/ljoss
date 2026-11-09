@@ -1,10 +1,18 @@
 import SwiftUI
 
+extension EnvironmentValues {
+    /// Editing what a pedal plays (D17, O7): what the engine can't do is hidden rather than shown
+    /// dead (lane pan, splits other than Y, the interface's own knobs), and what the pedal's document
+    /// has no place for (a chain's source) isn't offered.
+    @Entry var editsPedal = false
+}
+
 /// Parameter editing for whatever is selected on the canvas.
 struct InspectorSheet: View {
     @Environment(RigEditor.self) private var editor
     @Environment(EngineSession.self) private var session: EngineSession?
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.editsPedal) private var editsPedal
 
     var body: some View {
         NavigationStack {
@@ -138,7 +146,9 @@ struct InspectorSheet: View {
     /// network client.
     @ViewBuilder
     private func assetSection(for block: Block) -> some View {
-        let needed = BlockMappings.mapping(for: block.componentID)?.requiredAssets ?? []
+        let needed: [AssetKind] = block.componentID.hasPrefix(DocumentDecoder.enginePrefix)
+            ? Array(Set(DocumentDecoder.fileParams(String(block.componentID.dropFirst(DocumentDecoder.enginePrefix.count))).values)).sorted { $0.rawValue < $1.rawValue }
+            : BlockMappings.mapping(for: block.componentID)?.requiredAssets ?? []
         if let session, session.connection.isOnline, !needed.isEmpty {
             Section {
                 ForEach(needed, id: \.self) { kind in
@@ -181,7 +191,9 @@ struct InspectorSheet: View {
     private func ioEditor(chainID: UUID, isInput: Bool) -> some View {
         if let chainIndex = editor.rig.chains.firstIndex(where: { $0.id == chainID }) {
             let chain = editor.rig.chains[chainIndex]
-            let params = isInput ? Catalogue.inputParams(for: chain.source) : Catalogue.outputParams
+            let all = isInput ? Catalogue.inputParams(for: chain.source) : Catalogue.outputParams
+            // On a pedal only what reaches its engine: the output's level. The rest is the interface's.
+            let params = editsPedal ? all.filter { ioReason($0.id, isInput: isInput) == nil } : all
             let node = isInput ? chain.input : chain.output
 
             Form {
@@ -192,15 +204,18 @@ struct InspectorSheet: View {
                     ))
                     .frame(minHeight: Metrics.minTouchTarget)
 
-                    Picker("Source", selection: Binding(
-                        get: { chain.source },
-                        set: { editor.rig.chains[chainIndex].source = $0 }
-                    )) {
-                        ForEach(SourceKind.allCases) { s in Text(s.displayName).tag(s) }
+                    if !editsPedal {
+                        Picker("Source", selection: Binding(
+                            get: { chain.source },
+                            set: { editor.rig.chains[chainIndex].source = $0 }
+                        )) {
+                            ForEach(SourceKind.allCases) { s in Text(s.displayName).tag(s) }
+                        }
+                        .frame(minHeight: Metrics.minTouchTarget)
                     }
-                    .frame(minHeight: Metrics.minTouchTarget)
                 }
 
+                if !params.isEmpty {
                 Section {
                     ForEach(params) { param in
                         ParamRow(
@@ -223,6 +238,7 @@ struct InspectorSheet: View {
                         Text("Settings marked here are the interface's, not the rig's. They are remembered, and never sent to the device.")
                     }
                 }
+                }
             }
             .formStyle(.grouped)
             .navigationTitle(isInput ? "Input" : "Output")
@@ -240,6 +256,10 @@ struct InspectorSheet: View {
             let path = address.container
             Form {
                 Section {
+                    if editsPedal {
+                        LabeledContent("Mode", value: SplitMode.yCable.displayName)
+                            .frame(minHeight: Metrics.minTouchTarget)
+                    } else {
                     Picker("Mode", selection: Binding(
                         get: { section.splitMode },
                         set: { m in editor.rig.mutateParallel(in: path, parallelID: id) { $0.splitMode = m } }
@@ -247,6 +267,7 @@ struct InspectorSheet: View {
                         ForEach(SplitMode.allCases) { m in Text(m.displayName).tag(m) }
                     }
                     .frame(minHeight: Metrics.minTouchTarget)
+                    }
 
                     // A Y split is routing; the other three are real DSP the engine
                     // has not built. Saying so here beats a refusal after the fact,
@@ -281,6 +302,7 @@ struct InspectorSheet: View {
                     Section("Lane \(index + 1)") {
                         LabeledSlider(title: "Level", unit: "dB", range: -60...12,
                                       value: laneBinding(path, id, index, \.level))
+                        if !editsPedal {
                         VStack(alignment: .leading, spacing: 4) {
                             LabeledSlider(title: "Pan", unit: "%", range: -100...100,
                                           value: Binding(
@@ -293,6 +315,7 @@ struct InspectorSheet: View {
                                     .font(.caption).foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
+                        }
                         }
                         Toggle("Mute", isOn: Binding(
                             get: { lane.isMuted },
