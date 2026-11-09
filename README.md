@@ -29,6 +29,16 @@ xcodebuild -project Ljoss.xcodeproj -scheme Ljoss -destination 'platform=macOS' 
 xcodebuild -project Ljoss.xcodeproj -scheme Ljoss -destination 'platform=iOS Simulator,name=iPhone 17 Pro' build
 ```
 
+To build this checkout and run it, in one step, on a Mac:
+
+```bash
+Tools/run
+```
+
+It builds into `build/run/`, quits any Ljoss already running, and opens that build. Every build
+carries the commit it came from (with `-dirty` for uncommitted changes), shown under the rig's
+name and in **Ljoss > About Ljoss**, so it is plain which copy is open.
+
 ## Test
 
 ```bash

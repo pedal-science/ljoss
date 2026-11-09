@@ -118,6 +118,7 @@ struct LjossApp: App {
         .defaultSize(width: 1180, height: 820)
         .commands {
             ExportRigCommands(controller: exporter, library: library)
+            AboutCommands()
         }
         #endif
     }

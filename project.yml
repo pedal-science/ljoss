@@ -26,8 +26,26 @@ targets:
           - "Ljoss.entitlements"
       - path: Ljoss/Resources/AppIcon.icon
         type: file
+    # The commit the app was built from, into the built Info.plist as `LjossCommit`, read by
+    # `BuildInfo` and shown in the window and the About panel. A post-build phase runs after the
+    # plist is generated and before Xcode signs the app, and it runs on every build (no
+    # dependency analysis), so an incremental build can't keep the last commit's label.
+    postBuildScripts:
+      - name: Stamp the commit
+        basedOnDependencyAnalysis: false
+        script: |
+          commit=$(git -C "$SRCROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)
+          if [ "$commit" != unknown ] && [ -n "$(git -C "$SRCROOT" status --porcelain 2>/dev/null)" ]; then
+            commit="$commit-dirty"
+          fi
+          plist="$TARGET_BUILD_DIR/$INFOPLIST_PATH"
+          /usr/libexec/PlistBuddy -c "Delete :LjossCommit" "$plist" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :LjossCommit string $commit" "$plist"
     settings:
       base:
+        # The commit stamp above reads the repository's .git, which a sandboxed script phase
+        # may not.
+        ENABLE_USER_SCRIPT_SANDBOXING: "NO"
         # Not the `com.example` prefix above: this is the app's own identity, and it is what
         # macOS ties the Local Network permission, and the keychain item holding the engine
         # token, to. A different identifier is a different app to the system: it asks for the

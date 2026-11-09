@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Build ljoss from this checkout and open that build, so the app on screen is the code here.
+#
+#   Tools/run              generate the project, build, quit any running Ljoss, open this build
+#   Tools/run --no-launch  build only, and say where the app is
+#
+# Every build goes to one place, build/run/, so there is one copy of the app made by this script
+# rather than one per invocation. The commit it was built from (with -dirty for uncommitted
+# changes) is stamped into the app and shown under the rig's name and in Ljoss > About Ljoss.
+set -euo pipefail
+
+launch=1
+case "${1:-}" in
+  "") ;;
+  --no-launch) launch=0 ;;
+  *) echo "usage: Tools/run [--no-launch]" >&2; exit 2 ;;
+esac
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+derived="$repo/build/run"
+log="$derived/build.log"
+app="$derived/Build/Products/Debug/Ljoss.app"
+mkdir -p "$derived"
+cd "$repo"
+
+# New or removed source files only reach the project through xcodegen.
+xcodegen generate --quiet
+
+echo "building ljoss $(git rev-parse --short HEAD) (log: $log)"
+if ! xcodebuild -project Ljoss.xcodeproj -scheme Ljoss -destination 'platform=macOS' \
+     -derivedDataPath "$derived" build >"$log" 2>&1; then
+  grep -E "error:|BUILD FAILED" "$log" | head -30 || tail -30 "$log"
+  echo "build failed; the full log is $log" >&2
+  exit 1
+fi
+commit=$(/usr/libexec/PlistBuddy -c "Print :LjossCommit" "$app/Contents/Info.plist")
+
+if (( ! launch )); then
+  echo "built ljoss $commit: $app"
+  exit 0
+fi
+
+# Asked to quit rather than killed: quitting flushes the rig library's autosave and stops the
+# local engine's daemon (AppDelegate).
+if pgrep -x Ljoss >/dev/null; then
+  echo "quitting the Ljoss that is running"
+  osascript -e 'tell application id "cc.hemsley.ljoss" to quit' >/dev/null 2>&1 || true
+  for _ in {1..50}; do
+    pgrep -x Ljoss >/dev/null || break
+    sleep 0.2
+  done
+  if pgrep -x Ljoss >/dev/null; then
+    echo "Ljoss is still running (a dialog open?); quit it and run this again" >&2
+    exit 1
+  fi
+fi
+
+open "$app"
+echo "running ljoss $commit from $app"

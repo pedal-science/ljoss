@@ -60,6 +60,11 @@ struct RigEditorView: View {
         .onAppear { DemoMode.current?.start(editor: editor, engine: session) }
         #endif
         .navigationTitle(editor.rig.name)
+        #if os(macOS)
+        // Which build this is, always in view: there are several copies of the app on a
+        // development Mac, and this is how to tell which one is open (`BuildInfo`).
+        .navigationSubtitle(BuildInfo.label)
+        #endif
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif

@@ -13,7 +13,13 @@ The Xcode project is generated from `project.yml` and not committed.
 xcodegen generate
 xcodebuild -project Ljoss.xcodeproj -scheme Ljoss -destination 'platform=macOS' build
 ./Tests/run-model-tests.sh        # model, geometry, encoder and wire assertions; plain swiftc
+Tools/run [--no-launch]           # build this checkout into build/run/, quit any Ljoss, open this build
 ```
+
+Every build stamps its commit (`-dirty` for uncommitted changes) into the app's Info.plist as
+`LjossCommit`; the window shows it under the rig's name and **Ljoss > About Ljoss** shows it too
+(`Ljoss/App/BuildInfo.swift`). To hand Rik a build to try, use `Tools/run`: it is the one copy
+that is known to be this checkout's code.
 
 Checks that need a real daemon are tools, not tests: `Tools/dump-engine-document.sh`,
 `Tools/check-device.sh` and `Tools/check-streaming.sh` (see `docs/ENGINE.md`).
