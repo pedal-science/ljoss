@@ -8,18 +8,28 @@ See [DRAG-ENGINE.md](DRAG-ENGINE.md) for the drag pipeline, which is the most
 intricate part and has its own document, and [ENGINE.md](ENGINE.md) for how a rig
 reaches a namchain device.
 
+**Since D17 (2026-11-09) ljoss is a view of pedals and keeps no rigs** (pedal.project's
+`docs/pedal-owns-state.md`). The window is `App/PedalWindow.swift`: the pedals in the sidebar,
+and the selected pedal's running rig in the editor's pane, built from the engine's document and
+edited through it. The editor, the canvas, the drag engine and the tree edits below are unchanged;
+what changed is where a rig comes from and where an edit goes. `ContentView` and `RigLibrary` remain
+for the video's scripted run (`DemoMode`), for reading ljoss's old rigs to copy them to a pedal,
+and for the export; nothing writes the old rigs any more.
+
 ## Layers
 
 ```
 App/          Scene, the split-view / stack shell, and the File menu's export
 Views/        Canvas, node tiles, palette tray, inspector, library, settings, design tokens
 DragEngine/   Drag state, frame registry, hit testing, slot mapping, the gesture
-Engine/       The namchain client: block mapping, the encoder, framing, the session,
-              and the local engine this app can run itself
+Engine/       The namchain client: block mapping, the encoder and decoder, framing, events,
+              the session, and the local engine (no longer offered in the UI)
+Pedal/        Each pedal: discovery, pedald's API and events, the session and the fleet,
+              comparing files, and copying old rigs over
 Assets/       The local model and IR library: folders, scanning, sniffing, ordering
 Model/        The rig tree, addressing, and the edit algorithms
 Store/        Persistence, starter content, and the export's two documents and zip
-Catalogue/    The 102 effect blocks and their parameters
+Catalogue/    The 102 effect blocks and their parameters, and the pedal's block templates
 ```
 
 Dependencies point downward. `Model/` knows nothing about SwiftUI and compiles
@@ -28,8 +38,11 @@ invocation and no test host. `Catalogue/` and the lower half of `Engine/` hold t
 same line for the same reason: the encoder is where a silent mistake is most
 expensive, so it has to be cheap to assert.
 
-`Engine/` sits above `Model/` and `Catalogue/` and below `Views/`. It reads a rig
-and never writes one — see [ENGINE.md](ENGINE.md).
+`Engine/` sits above `Model/` and `Catalogue/` and below `Views/`. It encodes a rig into
+the engine's document and decodes the engine's document back into a rig — see
+[ENGINE.md](ENGINE.md). `Pedal/` sits beside it: the pure half (the protocol types, the event
+stream's framing, known pedals, the client, the file comparison, the rig migration) is in the fast
+test set, and the half that holds connections is not.
 
 The local engine's decisions are split along that same line deliberately:
 `Engine/LocalEnginePlan.swift` resolves paths and builds the daemon's command line and is in
@@ -160,6 +173,10 @@ check, a naive remove-then-insert either loses the subtree or builds a cycle.
 
 ## Persistence
 
+**Superseded by D17 for rigs:** the pedal stores them, saves edits by itself and keeps their undo
+history. ljoss writes no rig; what follows describes the old rig files, which are still read (to
+copy them to a pedal) and are still the format of the export.
+
 One JSON file per rig under
 `~/Library/Application Support/Ljoss/Rigs/`, written atomically, with
 edits coalesced behind a 400 ms debounce and flushed when the scene leaves
@@ -278,10 +295,10 @@ Three consequences worth stating, because each was a choice:
   *inside* each navigation container rather than to the shell: a toolbar item is
   collected from the content up, and a modifier on a view that merely *contains* the
   stack writes a preference nobody reads.
-- **The rig `selection` is untouched across the swap.** The editor is keyed on the rig
-  id, so returning rebuilds it the way switching rigs already rebuilds it, and
-  `RigEditor.rig.didSet` writes every edit through `RigLibrary` immediately, so
-  nothing is lost with the view.
+- **The pedal selection is untouched across the swap.** Since D17 the editor shows the
+  selected pedal's running rig, and every edit has already gone to the pedal, so nothing is
+  lost with the view. (`PedalWindow` owns the mode now; `ContentView` keeps it for the scripted
+  run.)
 - **Entering settings forces the sidebar visible and leaving restores it.** The areas
   list *is* the sidebar in that mode, so a collapsed one would leave the user in a page
   with no way out.
@@ -389,7 +406,8 @@ regression is silent rather than a crash:
 ```
 
 It compiles `Model/`, `Catalogue/`, the slot mapping, the flow geometry, the
-SwiftUI-free half of `Engine/`, the SwiftUI-free half of `Assets/`, and the export — the
+SwiftUI-free half of `Engine/` (the decoder and the events too), the pure half of `Pedal/`,
+the SwiftUI-free half of `Assets/`, and the export — the
 zip format, the two documents, the selection and the controller that asks for a place to
 put them — with `swiftc` and runs the assertions. No test host, no scheme, about five
 seconds. None of those sources depend on SwiftUI, so this needs nothing from Xcode beyond

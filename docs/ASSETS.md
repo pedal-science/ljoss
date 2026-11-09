@@ -2,12 +2,13 @@
 
 What Settings → Models & IRs lists, and why it is built the way it is.
 
-This is **not** the device's library. A rig names its amp model and its impulse response
-by the id `engine.assets` gave it, on the device that will play it
-([ENGINE.md](ENGINE.md)); this is the app's own reading of files on the user's disk, and
-nothing here is sent to namchain. There is no write path on either side — namchain's
-`docs/assets.md` says so for the daemon, and this feature says it for the app. What the
-page is for is telling the user what they have.
+This is **not** a pedal's library. A rig names its amp model and its impulse response
+by the id `engine.assets` gave it, on the pedal that plays it
+([ENGINE.md](ENGINE.md)); this is the app's own reading of files on the user's disk. What the
+page is for is telling the user what they have, and (since D17, 2026-11-09) being one side of
+**Compare Files…**, the only way a file crosses between ljoss and a pedal ("Comparing with a
+pedal", below). The pedal's own writer is pedald, which never replaces a file; namchain's
+`docs/assets.md` still has no write path.
 
 The vocabulary is deliberately namchain's, so that the two libraries describe the same
 file the same way: an id is the path under its root without the extension, a `.wav` is an
@@ -41,7 +42,8 @@ promises "a file in this library", and a link out of it would make that a promis
 list cannot keep.
 
 **The cache key is size and modification date.** A file that matches the entry the last
-scan stored is carried over unread, keeping its parse *and* the day it was first added;
+scan stored is carried over unread, keeping its parse, its SHA-256 *and* the day it was first
+added;
 a file that does not match is read again; a file that is gone takes its entry with it.
 `stats.parsed` counts the files whose headers were actually read, so "only re-read what
 changed" is asserted in `Tests/AssetTests.swift` rather than claimed in a comment — a
@@ -173,6 +175,36 @@ scanning, then "N files, A added, U updated, R removed", then nothing five secon
 later. A row that came and went would move the list under the pointer exactly when the
 user is reading it, so it keeps its shape and shows information only when there is some.
 
+**Each file read is hashed** (SHA-256, in 1 MiB chunks, `AssetScan.sha256(of:)`), because a
+pedal is compared with by content, not by name. The hash rides on the same cache: an unchanged
+file isn't read again, and an entry stored by a build from before hashes counts as changed, so it
+is read once for its hash and never after. `Tests/AssetTests.swift` asserts all three.
+
+## Comparing with a pedal
+
+`Pedal/FileComparison.swift` (pure, and in the test runner) takes this library's files and a
+pedal's listing, which carries pedald's hash for each file, and says what each side lacks:
+
+- **Content decides.** A file whose hash the other side has anywhere, under any name, is present
+  there.
+- **A file the other side lacks goes to the same path**, unless that path or its id is taken
+  there by something else. Then both are kept, and the incoming one is named after where it came
+  from: `Twin (vip).nam` into ljoss, `Twin (<this computer>).nam` onto a pedal, then `(vip 2)`.
+- **Nothing is deleted or overwritten, and no deletion is offered.** An upload is a `PUT` with
+  `If-None-Match: *`; a 412 (the path appeared meanwhile) renames and tries again.
+- **A file with no hash yet** (the pedal hashes in the background) is counted, not guessed at.
+
+The sheet (`Views/PedalFilesViews.swift`) opens by itself the first time ljoss meets a pedal id,
+and from **Compare Files…** after that: two boxes, "Add to <pedal>" and "Add to ljoss", both
+ticked, each with a tick per file. Files coming in go to one folder, chosen once and remembered
+(default: the first library folder), keeping their sub-folders; a folder that isn't in the library
+is added to it, and the library rescans.
+
+**ljoss's old rigs** reach a pedal the same way, one at a time, from **Copy ljoss's Rigs…**
+(`Pedal/RigMigration.swift`): what the pedal can't play is left out and listed, each file a rig
+names is found on the pedal by its hash or uploaded, the references are rewritten to the pedal's
+ids, and the rig is created with `POST /library/rigs`. The old rig files are left as they were.
+
 ## Stored where
 
 SwiftData, in `~/Library/Application Support/Ljoss/AssetLibrary.store` — one store rather
@@ -214,8 +246,7 @@ because nothing has actually been saved.
 
 ## What is not here
 
-- **No way to give a model to namchain.** The device's library is the daemon's, and a
-  document names an id from it; connecting the two is a separate feature with its own
-  questions (uploading, ids that collide, a device that is offline).
+- **No sync.** Compare Files… copies what is asked for, when it is asked; nothing watches
+  either side, and nothing is deleted on either.
 - **No editing, renaming, tagging or favourites.** The library lists what is on disk.
 - **No presets or folders of its own.** The directory tree is the filing.

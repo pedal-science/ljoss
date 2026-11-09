@@ -10,23 +10,31 @@ and the operational references are its `docs/daemon.md`, `docs/schema.md`,
 `docs/macros.md` and `docs/assets.md`. Nothing here restates them; this records what
 *this* side does and the decisions behind it.
 
+**Since D17 (2026-11-09) the pedal owns the document** (pedal.project's
+`docs/pedal-owns-state.md`). ljoss is a view of each pedal it finds: it reads the document the
+engine is playing, draws it with the pedal's block templates, sends edits to `namchaind`, sends
+commands (play a rig, create, rename, delete, banks, undo, redo, files) to `pedald`, and is told of
+every change, whoever made it. It keeps no rigs of its own. What follows says how; where an older
+decision is replaced, it says so.
+
 ## Who does what
 
 | Job | Owner |
 | --- | --- |
-| The document — library, tree edits, drag invariants | **app** |
+| The running document | **engine**, pushed to subscribers (`engine.subscribe`) |
+| Stored rigs, banks, undo history, autosave | **pedald** (`/library/rigs`, `/bank`, `/undo`, `GET /events`) |
+| The block templates — names, 0–10 knobs, which engine nodes a block is | **pedald** serves them (`GET /catalogue`); their source is this app's `Catalogue/`, exported by `Tools/export-templates` |
+| Reading a document back into a tree (`DocumentDecoder`), drawing it, tree edits, drag invariants | **app** |
 | Flattening the tree into a graph: parallel → `nc.split` + lanes + `nc.mix` | **app** |
 | Lowering a block into primitives: EQ bands, feedback delay, tone stack | **engine** |
 | The running plan, transitions, ramps, health | **engine** |
-| Models and impulse responses | **engine**, listed by `engine.assets` |
+| Models and impulse responses | **pedald** writes them (uploads never replace a file); the **engine** lists them (`engine.assets`) |
 | Presentation — subtitle, SF Symbol, source suitability | **app**, keyed by type id |
 
 The app also keeps its **own** list of the user's model and IR files, under Settings →
-Models & IRs. It is a listing for the user's benefit and nothing more: no rig names
-anything from it, no document carries one, and there is no way to put a file on the
-device — the device's library is the operator's, and a rig still names an id from
-`engine.assets`. That is a deliberate boundary rather than a gap; see
-[ASSETS.md](ASSETS.md).
+Models & IRs, hashed. No rig names anything from it: a rig names an id from the pedal's
+library (`engine.assets`). Files cross between the two only through **Compare Files…**, by
+content, with nothing deleted or overwritten; see [ASSETS.md](ASSETS.md).
 
 ### Why the app flattens but the engine lowers
 
@@ -163,15 +171,30 @@ has, or copy the file into its library, and the block plays. The lookup is
 `EngineStatus.missingAsset(element:)`, so it's covered by the wire tests.
 
 **Engine state is never rig data.** Connection, health, generation and the schema
-live in `EngineSession`, beside `RigLibrary` and never inside a `Rig`. Writing a
-generation into the document would mark every rig modified and thrash the 400 ms
-autosave debounce.
+live in `EngineSession`, never inside a `Rig`.
 
-**The engine is a sink, not a mirror.** This app owns the document; `rig.get` is a
-diagnostic and nothing is ever rehydrated from it. When the two disagree, the
-recovery is to re-send the whole document, which is a button.
+~~**The engine is a sink, not a mirror.**~~ **Superseded by D17:** the engine's document *is*
+the rig. ljoss subscribes, reads it with `rig.get`, and decodes it (`DocumentDecoder`) with the
+pedal's templates and the document's `meta` (each block's template and slot, layout, chain type).
+The decoder keeps a `DocumentIdentity` — the node ids and the values as the engine holds them —
+so encoding an unedited tree gives back the same document, and an edit sends only what changed.
+A change pushed by anyone else (rigpa, a footswitch, another ljoss) is adopted the same way.
 
 ## Sending an edit
+
+**Through the pedal (D17).** `EngineEdits` compares the pedal's own document, as last read or
+pushed, with the edited tree's encoding, matching nodes by id and connections as a set, and sorts
+the difference into three kinds:
+- **ramps** go as `rig.patch` `set_param`, as below;
+- **a bypass** goes as a `rig.patch` `bypass` op;
+- **anything structural** goes as `rig.apply` with `if_seq`, the sequence number of the document
+  it was made from. A stale one is refused as `conflict`; ljoss then reads the pedal's document
+  again, adopts it, and says so.
+
+Every edit is tagged `gesture:<uuid>`, and a new gesture starts after 0.8 s without an edit, so
+pedald makes one drag one undo step. The tag is how pedald tells an edit from a performance change,
+and saves the edit by itself: there is no Save button. What follows is the mechanism underneath,
+from before D17, and still how a ramp is paced.
 
 namchain has two paths for an edit. This app picks between them by what the engine
 will do with the edit, not by the kind of control (pedal.project's
@@ -212,7 +235,8 @@ comparison can't show to be a ramp is treated as structural.
   the two back in step.
 
 Not done yet: a bypass that ramps, which needs the engine to fade a node to its dry
-input without a rebuild, and an edit history.
+input without a rebuild. The edit history is the pedal's (`POST /undo`, `/redo`), shared by every
+view.
 
 ## Levels
 
@@ -308,7 +332,11 @@ it is not drawn on the canvas, not saved in the library and not in an export (th
 
 ## The local engine
 
-Settings → Hardware offers the other way round as well: **Connect to this computer**, which runs a
+**Not offered since D17 (O6):** the "this computer" controls and the start at launch are gone
+from the UI. The code below is left in place and nothing new is built for it; this section records
+what it does if it comes back.
+
+Settings → Hardware offered the other way round as well: **Connect to this computer**, which runs a
 `namchaind` as a child of this app and points the session at it. It is a development and audition
 aid, not a deployment: namchain's `docs/daemon.md` §"The CoreAudio backend" owns what the daemon
 promises, and this section owns only what the app does about it.
@@ -400,9 +428,18 @@ from this one:
   `503aac9` it refused anything over 1 MiB, and the daemon hung up after a reply that
   large.
 
-There is no discovery — no mDNS, no Bonjour — so the host is typed in. There is no
-TLS either: the token travels in clear text, and off a trusted network the documented
-answer is a tunnel. There is no push, so `engine.status` is polled at 2 Hz.
+**Finding pedals (D17).** Each pedal announces `_pedal._tcp` over DNS-SD with its id and name;
+`PedalDiscovery` browses for it, and `PedalFleet` also tries each known pedal's remembered address.
+A pedal is known by its id, not its address, with one token per id in the keychain, asked for
+once, and offered only to a host whose name or address matches that pedal. ljoss keeps a live
+connection to every known pedal it can reach (pedald's API and event stream, and the engine's
+control connection) and shows one. There is no TLS: the token travels in clear text, and off a
+trusted network the documented answer is a tunnel.
+
+**Push.** The engine connection subscribes (`engine.subscribe`): the pedal on screen gets every
+value as it moves, the others rig and state events only. pedald's `GET /events` says what each
+footswitch, MIDI message or app did. `engine.status` is still polled at 2 Hz for health and
+generations.
 
 **The app connects by itself.** A device that has been set up is connected at launch
 and kept connected.
@@ -428,11 +465,27 @@ Engine/EngineProtocol.swift    requests and responses
 Engine/EngineFraming.swift     the length prefix
 Engine/EngineClient.swift      an actor over NWConnection
 Engine/EngineSettings.swift    host, port, and the token in the keychain
-Engine/EngineSession.swift     connection, streamed ramps, debounced documents, status polling
+Engine/EngineEvents.swift      the engine's pushed events
+Engine/DocumentDecoder.swift   a document back into a tree, with its identity
+Engine/EngineSession.swift     connection, subscription, streamed ramps, structural edits, status polling
 Engine/LocalEnginePlan.swift   the local engine's decisions: paths, refusals, the command line
 Engine/LocalEngine.swift       the local engine's child process
 Views/CoreAudioDevices.swift   the Mac's own devices, for the settings page that picks two
+Catalogue/Templates.swift      the pedal's block templates, and the blocks a pedal offers
+Pedal/PedalProtocol.swift      pedald's routes and events, as types
+Pedal/SSEParser.swift          the event stream's framing
+Pedal/KnownPedals.swift        pedals met before: id, name, address
+Pedal/PedalClient.swift        pedald over HTTP, and its event stream
+Pedal/FileComparison.swift     which files each side lacks, by content
+Pedal/RigMigration.swift       an old ljoss rig made into one a pedal plays
+Pedal/PedalDiscovery.swift     the DNS-SD browser
+Pedal/PedalSession.swift       one pedal: both connections, what it last said, its commands
+Pedal/PedalFleet.swift         every known pedal, and the one on screen
 ```
+
+The `Pedal/` files join the test runner on the same terms: all but the last three, which hold
+connections (`PedalDiscovery` is Network's browser, and the session and the fleet own an
+`EngineSession`), as `EngineClient` and `EngineSession` don't.
 
 The first six have **no SwiftUI and no Network**, which is what puts them in
 `run-model-tests.sh` alongside `Model/`. `EngineSettings.swift` (the keychain) and
