@@ -51,7 +51,7 @@ Tools/dev-backend
 
 It runs `namchaind` and `pedald` on loopback — the engine on 47816, the pedal service on 47820,
 which is the port **Add Pedal…** uses — reads `~/Documents/Audio/NAM` and `IRs`, and prints the
-host and token to add. It is silent (`null` backend), Ctrl-C stops both, and configs, token, rigs
+host, the token and a `pbcopy` line to paste it exactly. It is silent (`null` backend), Ctrl-C stops both, and configs, token, rigs
 and logs are under `build/dev-backend/`; `--reset` gives it a new pedal identity.
 
 ## Test
