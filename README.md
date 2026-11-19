@@ -43,6 +43,17 @@ It builds into `build/run/`, quits any Ljoss already running, and opens that bui
 carries the commit it came from (with `-dirty` for uncommitted changes), shown under the rig's
 name and in **Ljoss > About Ljoss**, so it is plain which copy is open.
 
+To try it against an engine on this Mac, with your own models:
+
+```bash
+Tools/dev-backend
+```
+
+It runs `namchaind` and `pedald` on loopback — the engine on 47816, the pedal service on 47820,
+which is the port **Add Pedal…** uses — reads `~/Documents/Audio/NAM` and `IRs`, and prints the
+host and token to add. It is silent (`null` backend), Ctrl-C stops both, and configs, token, rigs
+and logs are under `build/dev-backend/`; `--reset` gives it a new pedal identity.
+
 ## Test
 
 ```bash
@@ -103,7 +114,7 @@ bugs.
 | `Ljoss/Engine/` | The namchain client. The wire types, the block mapping, the tree-to-graph encoder, the protocol types and the framing have no SwiftUI and no Network, so they compile into the test runner; the client, settings and session sit above them. |
 | `Ljoss/Assets/` | The user's own models and impulse responses: the configured folders, the bounded sniff of a `.nam` or `.wav`, the brand table, the scan and its ordering, reconciling a scan against what is stored, and the two stores above them — the observable one and its SwiftData persistence. The six lower files have no SwiftUI, so they compile into the test runner. |
 | `Tests/` | Model-layer, flow-geometry, encoder and wire assertions, and their runner. |
-| `Tools/` | Two things that need a real engine rather than a fixture: a dump of what the encoder would send, and a handshake-and-apply against a running daemon. |
+| `Tools/` | Things that need a real process rather than a fixture: a dump of what the encoder would send, a handshake-and-apply against a running daemon, and `dev-backend`, which runs namchaind and pedald on this Mac so a pedal can be added in the app. |
 
 Rigs are stored as JSON under
 `~/Library/Application Support/Ljoss/Rigs/`, one file per rig.

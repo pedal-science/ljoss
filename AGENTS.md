@@ -24,7 +24,8 @@ Every build stamps its commit (`-dirty` for uncommitted changes) into the app's 
 that is known to be this checkout's code.
 
 Checks that need a real daemon are tools, not tests: `Tools/dump-engine-document.sh`,
-`Tools/check-device.sh` and `Tools/check-streaming.sh` (see `docs/ENGINE.md`).
+`Tools/check-device.sh` and `Tools/check-streaming.sh` (see `docs/ENGINE.md`), and
+`Tools/dev-backend` runs namchaind and pedald on this Mac so the app can be pointed at one.
 `Tools/export-templates` writes the block templates pedald serves (pedal.project's
 `devices/common/rootfs/usr/local/lib/pedald/templates.json`) from `Catalogue/`; run it when a playable
 block's name, knobs or mapping changes.

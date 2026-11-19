@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+# dev-backend — namchaind and pedald on this Mac, so ljoss can be pointed at them.
+#
+# ljoss edits a *pedal*, and a pedal is two things: pedald's HTTP API and the namchaind it
+# follows. This starts both, read-only against your own NAM and IR folders, and prints the
+# host and token for ljoss's Add Pedal… sheet. Nothing on a real pedal is touched.
+#
+#   Tools/dev-backend
+#
+#   --nam DIR          your .nam library          (default ~/Documents/Audio/NAM)
+#   --irs DIR          your impulse responses     (default ~/Documents/Audio/IRs)
+#   --port N           pedald's HTTP port         (default 47820, which is ljoss's)
+#   --engine-port N    the engine's control port  (default 47816)
+#   --reset            new token, pedal identity and rigs; ljoss must add it again
+#   -h, --help         this
+#
+# Ctrl-C stops both. The configs, token, rigs and logs are under build/dev-backend/, so a
+# second run comes back with the same pedal (and the same token) unless --reset is given.
+set -euo pipefail
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+WORKSPACE=$(cd "$HERE/.." && pwd)
+DEV=${DEV_BACKEND_DIR:-$HERE/build/dev-backend}
+NAM=${HOME}/Documents/Audio/NAM
+IRS=${HOME}/Documents/Audio/IRs
+PORT=47820
+ENGINE_PORT=47816
+RESET=0
+
+usage() { awk 'NR > 1 && /^set -euo/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "$0"; }
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --nam) NAM=$2; shift 2 ;;
+    --irs) IRS=$2; shift 2 ;;
+    --port) PORT=$2; shift 2 ;;
+    --engine-port) ENGINE_PORT=$2; shift 2 ;;
+    --reset) RESET=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) printf 'dev-backend: unknown option %s\n' "$1" >&2; exit 2 ;;
+  esac
+done
+
+die() { printf 'dev-backend: %s\n' "$*" >&2; exit 1; }
+
+# The two things this runs come from the sibling repositories, as the workspace lays them out.
+NAMCHAIND=$WORKSPACE/namchain/build-mac/namchaind
+[[ -x $NAMCHAIND ]] || NAMCHAIND=$WORKSPACE/namchain/build/namchaind
+[[ -x $NAMCHAIND ]] || die "no namchaind. Build one:
+  cd $WORKSPACE/namchain && cmake -S . -B build-mac -G Ninja -DCMAKE_BUILD_TYPE=Release
+  cmake --build build-mac --target namchaind"
+ROOTFS=$WORKSPACE/pedal.project/devices/common/rootfs
+PEDALD=$ROOTFS/usr/local/sbin/pedald
+[[ -f $PEDALD ]] || die "no pedald at $PEDALD"
+COST=$WORKSPACE/pedal.project/devices/vip/rootfs/etc/namchain/cost.json
+[[ -f $COST ]] || die "no cost table at $COST"
+
+for port in "$PORT" "$ENGINE_PORT"; do
+  if nc -z 127.0.0.1 "$port" 2>/dev/null; then
+    die "something already listens on 127.0.0.1:$port — stop it, or choose another port"
+  fi
+done
+
+# The two libraries are read, never written. A missing one is a working backend with nothing
+# to offer, not a failure; the empty folder keeps the daemons' roots real.
+[[ -d $NAM ]] || { printf 'dev-backend: no NAM folder at %s; using an empty one\n' "$NAM" >&2; }
+[[ -d $NAM ]] || NAM=$DEV/empty-models
+[[ -d $IRS ]] || { printf 'dev-backend: no IR folder at %s; using an empty one\n' "$IRS" >&2; }
+[[ -d $IRS ]] || IRS=$DEV/empty-irs
+
+(( RESET )) && rm -rf "$DEV"
+mkdir -p "$DEV"/{logs,state,cache,library/rigs} "$NAM" "$IRS"
+
+# One token, kept between runs so ljoss's keychain entry stays valid.
+if [[ ! -s $DEV/token ]]; then
+  python3 -c 'import secrets; print(secrets.token_hex(32))' > "$DEV/token"
+  chmod 600 "$DEV/token"
+fi
+
+# The rigs the engine starts from, and pedald lists: a silent one, so the first launch needs no
+# model on disk. ljoss can make its own from here.
+python3 - "$DEV/library/rigs/Empty.json" <<'PY'
+import json, sys, uuid
+rig = {"name": "Empty", "chains": [{
+    "id": str(uuid.uuid4()).upper(), "name": "Guitar", "input_channel": 0, "output_channel": 0,
+    "nodes": [{"id": "in", "type": "nc.input"}, {"id": "out", "type": "nc.output"}],
+    "connections": [{"from": "in", "from_port": 0, "to": "out", "to_port": 0}]}]}
+json.dump(rig, open(sys.argv[1], "w"), indent=2)
+PY
+
+# vip's measured cost table, plus a figure for the macro node types it does not price. Without
+# those, a rig of an amp and a cab is charged the "unknown" cost and refused as over budget —
+# which it is not. The same table and the same reason as the video's dev backend
+# (comms/video/tools/dev-backend).
+python3 - "$COST" "$DEV/cost.json" <<'PY'
+import json, sys
+table = json.load(open(sys.argv[1]))
+row = table["core_percent"]["node"]
+biquad, ir8192 = row["nc.eq.biquad"], table["core_percent"]["IR"]["8192"]
+row.setdefault("fx.amp.tonestack", round(3 * biquad, 5))
+row.setdefault("fx.cab.ir", round(ir8192 + 2 * biquad, 5))
+row.setdefault("fx.eq.tilt", round(2 * biquad, 5))
+row.setdefault("fx.delay.feedback", round(row["nc.delay"] + row["nc.mix"], 5))
+json.dump(table, open(sys.argv[2], "w"), indent=2)
+PY
+
+python3 - "$DEV" "$NAM" "$IRS" "$PORT" "$ENGINE_PORT" <<'PY'
+import json, os, sys
+dev, nam, irs, port, engine_port = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
+
+# The engine: silent. Make it audible by setting "backend": "coreaudio" and either
+# "capture_path" (a WAV it loops) or "input_device" (a CoreAudio input UID).
+engine = {
+    "backend": "null",
+    "period_size": 64,
+    "sample_rate": 48000,
+    "capture_channels": 2,
+    "playback_channels": 2,
+    "rig": "Empty.json",
+    "rigs_root": os.path.join(dev, "library/rigs"),
+    "models_root": nam,
+    "irs_root": irs,
+    "socket": "namchaind.sock",
+    "lock_memory": False,
+    "rt_priority": 0,
+    "tcp_listen": True,
+    "tcp_address": "127.0.0.1",
+    "tcp_port": engine_port,
+    "tcp_token_file": os.path.join(dev, "token"),
+    "cost_table": os.path.join(dev, "cost.json"),
+}
+json.dump(engine, open(os.path.join(dev, "namchaind.json"), "w"), indent=2)
+
+# pedald: the pedal ljoss edits. There is no Pico on this Mac, so its UART is a path that
+# does not open; pedald says so in its log and carries on.
+pedald = {
+    "uart_device": os.path.join(dev, "no-pico"),
+    "http_host": "127.0.0.1",
+    "http_port": port,
+    "state_root": os.path.join(dev, "state"),
+    "cache_root": os.path.join(dev, "cache"),
+}
+json.dump(pedald, open(os.path.join(dev, "pedald.json"), "w"), indent=2)
+PY
+
+pids=()
+stop() {
+  for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+  wait 2>/dev/null || true
+}
+trap stop EXIT INT TERM
+
+(cd "$DEV" && exec "$NAMCHAIND" --config "$DEV/namchaind.json") > "$DEV/logs/namchaind.log" 2>&1 &
+pids+=($!)
+
+wait_port() {
+  local port=$1
+  for _ in $(seq 1 60); do
+    nc -z 127.0.0.1 "$port" 2>/dev/null && return 0
+    sleep 0.25
+  done
+  return 1
+}
+
+wait_port "$ENGINE_PORT" || { tail -5 "$DEV/logs/namchaind.log" >&2; die "the engine did not come up"; }
+
+( PEDALD_LIB=$ROOTFS/usr/local/lib exec python3 "$PEDALD" run \
+    --config "$DEV/pedald.json" --engine-config "$DEV/namchaind.json" ) \
+  > "$DEV/logs/pedald.log" 2>&1 &
+pids+=($!)
+
+wait_port "$PORT" || { tail -10 "$DEV/logs/pedald.log" >&2; die "pedald did not come up"; }
+
+TOKEN=$(head -1 "$DEV/token")
+info=$(curl -fsS -m 5 -H "Authorization: Bearer $TOKEN" -H "Pedal-Client: ljoss" \
+        "http://127.0.0.1:$PORT/pedal" 2>/dev/null || true)
+python3 - "$info" "$TOKEN" "$PORT" "$ENGINE_PORT" "$DEV" "$NAM" <<'PY'
+import json, sys
+info, token, port, engine_port, dev, nam = sys.argv[1:7]
+try:
+    p = json.loads(info)
+    name, pid = p.get("name", "?"), p.get("id", "?")
+except Exception:
+    name, pid = "?", "?"
+print()
+print("dev pedal is up — in ljoss, Add Pedal… :")
+print(f"  host   127.0.0.1")
+print(f"  token  {token}")
+print()
+print(f"  pedal    {name} ({pid})")
+print(f"  pedald   127.0.0.1:{port}   (ljoss's default port; the sheet has no port field)")
+print(f"  engine   127.0.0.1:{engine_port}   (null audio: nothing is heard)")
+print(f"  library  {nam}   (read only)")
+print(f"  logs     {dev}/logs")
+print()
+print("Ctrl-C stops both.")
+PY
+
+wait -n "${pids[@]}" || true
+die "a process stopped; see $DEV/logs"
