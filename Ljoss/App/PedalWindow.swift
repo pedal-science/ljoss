@@ -7,6 +7,7 @@ import SwiftUI
 /// was in `ContentView` (which the video's scripted run still uses, with its own rig).
 struct PedalWindow: View {
     @Environment(PedalFleet.self) private var fleet
+    @Environment(AssetLibrary.self) private var assets
 
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var showingSettings = false
@@ -30,6 +31,10 @@ struct PedalWindow: View {
         .sheet(item: $adding) { request in
             AddPedalSheet(request: request)
         }
+        // The palette's NAM blocks are built from the local library's gear (`NamGear`), so the
+        // fleet hears about a scan, and hears again whenever the library changes.
+        .task { fleet.setAssetEntries(assets.entries) }
+        .onChange(of: assets.entries) { _, entries in fleet.setAssetEntries(entries) }
         .sheet(item: Binding(get: { fleet.request }, set: { fleet.request = $0 })) { request in
             if let pedal = fleet.sessions[request.pedal] {
                 switch request {

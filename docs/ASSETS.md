@@ -41,9 +41,10 @@ and `.wav`, and refusing symlinks — the daemon's rules, for the daemon's reaso
 promises "a file in this library", and a link out of it would make that a promise the
 list cannot keep.
 
-**The cache key is size and modification date.** A file that matches the entry the last
-scan stored is carried over unread, keeping its parse, its SHA-256 *and* the day it was first
-added;
+**The cache key is size, modification date and the sniff that read it.** A file that matches
+the entry the last scan stored is carried over unread, keeping its parse, its SHA-256 *and* the
+day it was first added. `AssetEntry.sniffVersion` is `NAMSniff.version`: bump the version when
+what is read changes, and every file is re-read once, without touching the files;
 a file that does not match is read again; a file that is gone takes its entry with it.
 `stats.parsed` counts the files whose headers were actually read, so "only re-read what
 changed" is asserted in `Tests/AssetTests.swift` rather than claimed in a comment — a
@@ -101,9 +102,19 @@ What is read:
 
 | | From | Gives |
 | --- | --- | --- |
-| `.nam` | front | `metadata` (name, `gear_make`, `gear_model`), `architecture` |
-| `.nam` | tail | `sample_rate`, which the reference writer puts *after* the weights |
+| `.nam` | front | `metadata` (name, `gear_make`, `gear_model`, `gear_type`, `tone_type`), `architecture` |
+| `.nam` | tail | `sample_rate`, which the reference writer puts *after* the weights; and, in a `SlimmableContainer`, the container's own `metadata` |
 | `.wav` | header | `fmt ` rate, channels and bit depth; `data` length in frames |
+
+**A container's metadata is not the first `metadata` in the file.** A `SlimmableContainer`
+puts a `metadata` object inside every submodel — date, loudness, gain, and no gear — and its
+own, the one a capture declares its gear in, after the submodels near the end of the file.
+The front window finds the submodel's first, so when the make or model is still unknown the
+last 64 KiB is searched backwards for a complete `metadata` object. An object whose start
+was in the front window is skipped there: one the front could not finish stays unknown
+rather than being completed from the bytes after it, which is the rule below. The pedal's own
+listing carries no gear fields at all, so this is ljoss's reading of the user's files, not
+something the pedal publishes.
 
 The `metadata` object is found by brace matching — string- and escape-aware — and then
 parsed with `JSONSerialization`, rather than pattern-matching fields out of the window,
@@ -243,6 +254,31 @@ A store that cannot be opened is a store the app works without. The container fa
 one that is not written anywhere, the page says so, and the library still lists and scans —
 it simply does not survive the session. That message is not cleared by a later write,
 because nothing has actually been saved.
+
+## The palette's NAM blocks
+
+The palette's NAM blocks are the library's gear, not fixed amp shells: one block per
+`gear_make` and `gear_model`, named after them ("Orange Rockerverb mk3"), with every capture
+of that gear in the block's model drop-down (`Catalogue/NamGear.swift`). A capture the file
+gives no make or model for is a block of its own, named after the capture, because grouping by
+nothing would put unrelated amps together.
+
+- **Only what the pedal has.** A block's captures are the local models the selected pedal also
+  has, matched by content (`sha256`, as Compare Files does) or, for a file whose hash is not
+  known yet, by its path id. A model the pedal lacks cannot be played, so it makes no block;
+  Compare Files… is how it gets there. A model on the pedal that the local library does not
+  know stays a bare NAM node in a rig, with no gear name.
+- **The category is the capture's own.** `gear_type` says what the thing is (`amp`, `amp_cab`,
+  `full-rig`, `pedal`), and `tone_type` refines a pedal: a compressor is a Dynamics block, a
+  chorus a Modulation one, and the other pedals Drive. A pedal capture outranks a full-rig one,
+  so the same overdrive captured through an amp is still the pedal's block. A capture with
+  neither is an Amp.
+- **A block is one `nc.nam` node** naming the chosen capture; the engine's `nc.nam` has no
+  other parameter. A rig reopened is drawn by the model its node names, so the gear's name and
+  its picker survive the round trip.
+- The eleven invented amps in `CatalogueData.swift` remain mapped, so a rig already holding one
+  still opens and edits, but the palette does not offer them; neither does it offer the engine's
+  own `nc.nam` type.
 
 ## What is not here
 

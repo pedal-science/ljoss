@@ -146,7 +146,7 @@ enum AssetKind: String, Hashable, Sendable, CaseIterable {
     /// from ever colliding with a catalogue parameter id, and the catalogue-driven
     /// inspector ignores keys it does not recognise — the same forward-compatibility
     /// argument `docs/ARCHITECTURE.md` makes for `componentID` being a `String`.
-    var valueKey: String { "engine.\(rawValue)" }
+    var valueKey: String { AssetValueKey.key(for: rawValue) }
 
     var noun: String {
         switch self {

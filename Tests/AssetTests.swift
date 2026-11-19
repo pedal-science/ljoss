@@ -102,6 +102,43 @@ func testAssetSniffing() {
     check(NAMSniff.nam(at: truncated).name == nil,
           "a metadata block that runs past the window is unknown, not half-read")
 
+    // A SlimmableContainer: the first `metadata` in the file belongs to a submodel and has no
+    // gear; the container's own is after the submodels, near the end.
+    let container = root.appending(path: "container.nam")
+    let padding = String(repeating: "1.5, ", count: 5000)
+    write("""
+    {"version": "0.7.0", "architecture": "SlimmableContainer",
+     "config": {"submodels": [{"max_value": 0.5, "model": {
+       "metadata": {"date": {"year": 2026}, "loudness": -23, "gain": 0.7},
+       "architecture": "WaveNet", "config": {}, "weights": [\(padding)1.5]}}]},
+     "metadata": {"name": "ORNG-V30-421", "gear_make": "Orange",
+                  "gear_model": "Orange Rockerverb mk3", "gear_type": "amp_cab",
+                  "tone_type": "crunch"},
+     "sample_rate": 48000}
+    """, to: container)
+    let containerInfo = NAMSniff.nam(at: container)
+    check(containerInfo.architecture == "SlimmableContainer"
+          && containerInfo.name == "ORNG-V30-421"
+          && containerInfo.make == "Orange" && containerInfo.model == "Orange Rockerverb mk3"
+          && containerInfo.gearType == "amp_cab" && containerInfo.toneType == "crunch",
+          "a container's own metadata, after its submodels, is the one that is read")
+
+    // A file whose metadata declares the gear, with a nested `metadata` after it (a training
+    // run): the one with the gear is the one to read, not simply the last.
+    let nested = root.appending(path: "nested-after.nam")
+    write("""
+    {"version": "0.7.0",
+     "metadata": {"name": "SLO", "gear_make": "Soldano", "gear_model": "SLO Pedal",
+                  "gear_type": "pedal", "tone_type": "crunch"},
+     "architecture": "WaveNet",
+     "config": {"training": {"metadata": {"date": {"year": 2026}, "loudness": -20}}},
+     "weights": [], "sample_rate": 48000}
+    """, to: nested)
+    let nestedInfo = NAMSniff.nam(at: nested)
+    check(nestedInfo.make == "Soldano" && nestedInfo.model == "SLO Pedal"
+          && nestedInfo.gearType == "pedal" && nestedInfo.toneType == "crunch",
+          "the metadata that declares the gear is read, with a nested metadata after it")
+
     let missing = root.appending(path: "nothing.nam")
     check(NAMSniff.nam(at: missing).architecture == nil, "a file that is not there reports nothing")
 

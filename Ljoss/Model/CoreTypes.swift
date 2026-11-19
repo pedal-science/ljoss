@@ -38,6 +38,15 @@ enum ParamValue: Codable, Hashable, Sendable {
     var boolValue: Bool? { if case .flag(let b) = self { b } else { nil } }
 }
 
+/// Where a block's chosen file lives in `Block.values`, keyed by kind. Kept here rather than
+/// only in `AssetKind` because a block is made with its default model before the encoder sees it.
+enum AssetValueKey {
+    static let model = "engine.model"
+    static let ir = "engine.ir"
+
+    static func key(for kind: String) -> String { "engine.\(kind)" }
+}
+
 /// The shape of a parameter, declared by the catalogue rather than stored per instance.
 enum ParamKind: Codable, Hashable, Sendable {
     case continuous(min: Double, max: Double)

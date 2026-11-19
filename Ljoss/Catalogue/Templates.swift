@@ -4,10 +4,12 @@ import Foundation
 //
 // A pedal serves its block templates (`GET /catalogue`): the 27 of ljoss's own blocks the engine can
 // play, written out by `Tools/export-templates`, with their names and 0–10 knobs. While a pedal is
-// being edited those are the blocks: each becomes a `ComponentSpec` (what the palette and inspector
-// show) and a `BlockMapping` (how the encoder lowers it), and ljoss's other ~75 blocks, which no engine
-// plays, are not offered. The engine's own types that its schema puts in the palette are offered too,
-// as engine blocks with the schema's parameters.
+// being edited every template becomes a `ComponentSpec` and a `BlockMapping`, so a rig that already
+// holds one still opens and still edits. The palette offers only the ones that don't need a NAM
+// capture: the eleven invented amps and the engine's own `nc.nam` type are left out, because the
+// palette's NAM blocks are the user's own gear, one per make and model (`NamGear`). The engine's
+// other palette types are offered as engine blocks with the schema's parameters when they need no
+// capture either.
 //
 // `ActiveBlocks` holds the set the selected pedal offers. `Catalogue` and `BlockMappings` look there
 // first, so the views and the encoder need no pedal of their own. With no set installed (the video's
@@ -16,6 +18,15 @@ import Foundation
 // Foundation only, so it compiles into the test runner.
 
 enum Templates {
+
+    /// Whether a template needs a NAM capture chosen before it can play: the eleven invented amps.
+    /// Those are not offered any more; the palette's NAM blocks are the library's own gear
+    /// (`NamGear`), one per make and model.
+    static func requiresModel(_ template: BlockTemplate) -> Bool {
+        template.nodes.contains { node in
+            node.assets.values.contains(AssetKind.model.rawValue)
+        }
+    }
 
     /// A template as a palette component. Its controls are its knobs; a knob the engine has nothing
     /// for is not one of them (D17: interface-only knobs are hidden, not shown as dead).
@@ -154,41 +165,67 @@ final class ActiveBlocks: @unchecked Sendable {
     private var mappings: [String: BlockMapping] = [:]
     private var order: [String] = []
     private var assets: [String: [String: AssetKind]] = [:]
+    /// The model a gear block is using, back to the block: what a decoded `nc.nam` node with that
+    /// model is drawn as, so a rig reopened shows the gear's block and its picker, not a bare NAM node.
+    private var gearByModel: [String: String] = [:]
     private var active = false
 
     init() {}
 
-    /// Install a pedal's blocks: its templates, then the engine's own palette types.
-    func install(templates: [BlockTemplate], schema: [SchemaNode]) {
+    /// Install a pedal's blocks: the library's gear blocks, then its templates that don't need a
+    /// NAM capture, then the engine's own palette types that don't either.
+    func install(templates: [BlockTemplate], schema: [SchemaNode], gear: [NamGearGroup] = []) {
         var specs: [String: ComponentSpec] = [:]
         var mappings: [String: BlockMapping] = [:]
         var order: [String] = []
         var assets: [String: [String: AssetKind]] = [:]
+        var gearByModel: [String: String] = [:]
+
+        for group in gear {
+            specs[group.id] = ComponentSpec(group.id, group.name, group.subtitle, group.category,
+                                            [.guitar, .bass], group.symbol, [],
+                                            gearModels: group.models.map(\.id))
+            mappings[group.id] = Self.gearMapping
+            order.append(group.id)
+            for model in group.models { gearByModel[model.id] = group.id }
+        }
+
         for template in templates {
+            // Every template stays readable and encodable, so a rig already holding one of the
+            // eleven invented amps still opens and still edits; only the palette leaves them out.
             specs[template.id] = Templates.spec(template)
             mappings[template.id] = Templates.mapping(template)
-            order.append(template.id)
+            if !Templates.requiresModel(template) { order.append(template.id) }
         }
         for node in schema {
+            let files = Templates.engineAssets(node)
             guard let spec = Templates.engineSpec(node) else { continue }
             specs[spec.id] = spec
-            order.append(spec.id)
-            let files = Templates.engineAssets(node)
+            // A `nc.nam` type is not offered: the library's gear blocks are the NAM blocks now.
+            if !files.values.contains(.model) { order.append(spec.id) }
             if !files.isEmpty { assets[node.id] = files }
         }
+
         lock.withLock {
             self.specs = specs
             self.mappings = mappings
             self.order = order
             self.assets = assets
+            self.gearByModel = gearByModel
             self.active = true
         }
     }
+
+    /// How a gear block lowers: one `nc.nam` node, whose model is the block's chosen capture.
+    private static let gearMapping = BlockMapping(
+        nodes: [NodeTemplate(suffix: "nam", type: "nc.nam", assets: ["model": .model])],
+        outOfBand: [:])
 
     /// Back to ljoss's own table: no pedal is being edited.
     func clear() {
         lock.withLock {
             specs = [:]; mappings = [:]; order = []; assets = [:]
+            gearByModel = [:]
             active = false
         }
     }
@@ -204,4 +241,7 @@ final class ActiveBlocks: @unchecked Sendable {
 
     /// The file parameters of an engine type (`nc.nam`'s `model`), from its schema.
     func engineAssets(_ type: String) -> [String: AssetKind] { lock.withLock { assets[type] ?? [:] } }
+
+    /// The gear block a model belongs to, for a decoded document naming that model.
+    func gearComponentID(forModel model: String) -> String? { lock.withLock { gearByModel[model] } }
 }

@@ -18,6 +18,12 @@ struct Block: Identifiable, Codable, Hashable, Sendable {
         self.componentID = componentID
         self.isEnabled = isEnabled
         self.values = values
+        // A NAM gear block is the library's capture of that gear: it starts on one, so the block
+        // plays as soon as it is dragged in, and the inspector's picker changes it after.
+        if values.isEmpty,
+           let model = Catalogue.resolve(componentID).gearModels.first {
+            self.values[AssetValueKey.model] = .option(model)
+        }
     }
 }
 

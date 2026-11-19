@@ -224,6 +224,31 @@ enum DocumentDecoder {
                           identity: state.identity, titles: state.titles)
     }
 
+    /// Redraw a decoded lone `nc.nam` block as the library's gear block when the model it names
+    /// belongs to one: the palette's block is the gear, and the pedal only stores its node.
+    ///
+    /// The block keeps its values and its element, so what comes back encodes to the same
+    /// document; only what the canvas calls it, and the picker it shows, change.
+    static func adoptingGear(_ decoded: DecodedRig,
+                             gear: (String) -> (componentID: String, name: String)?) -> DecodedRig {
+        let engineNAM = enginePrefix + "nc.nam"
+        var rig = decoded.rig
+        var titles = decoded.titles
+        var changed = false
+        for block in rig.allBlocks where block.componentID == engineNAM {
+            guard let model = block.values[AssetValueKey.model]?.optionValue,
+                  let found = gear(model) else { continue }
+            rig.mutateBlock(id: block.id) { $0.componentID = found.componentID }
+            if let element = decoded.origins[block.id] { titles[element] = found.name }
+            changed = true
+        }
+        guard changed else { return decoded }
+        var adopted = decoded
+        adopted.rig = rig
+        adopted.titles = titles
+        return adopted
+    }
+
     /// What a chain is for. The document's `meta.source` says, when a client wrote one; otherwise its
     /// name, as ljoss names chains.
     static func source(of chain: JSONValue, named name: String) -> SourceKind {

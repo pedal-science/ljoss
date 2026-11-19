@@ -203,12 +203,15 @@ func testEncodingFromTheTemplatesRoundTrips() {
     ActiveBlocks.shared.install(templates: templates, schema: [])
     defer { ActiveBlocks.shared.clear() }
 
-    check(Catalogue.offered.map(\.id) == templates.map(\.id), "templates: the palette is the pedal's blocks, in its order")
+    check(Catalogue.offered.map(\.id) == templates.filter { !Templates.requiresModel($0) }.map(\.id),
+          "templates: the palette is the pedal's blocks without the ones that need a NAM capture, in its order")
     let amp = Catalogue.resolve("amp.cleanblack")
     check(amp.params.map(\.id) == ["bass", "mid", "treble"],
           "templates: a block's knobs are its controls, and interface-only knobs are gone")
-    check(BlockMappings.mapping(for: "amp.britplexi")?.fromTemplate == true
-          && BlockMappings.mapping(for: "drive.green") == nil,
+    check(Catalogue.offered.allSatisfy { $0.id != "amp.britplexi" }
+          && BlockMappings.mapping(for: "amp.britplexi")?.fromTemplate == true,
+          "templates: an amp the palette no longer offers still maps, so a rig holding one still edits")
+    check(BlockMappings.mapping(for: "drive.green") == nil,
           "templates: a block the pedal doesn't offer has no mapping while it is active")
 
     // Every transform both ways, at the knob's grid points and at the engine's range.

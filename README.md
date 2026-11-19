@@ -11,7 +11,11 @@ editing is sent over TCP as you edit it.
 A rig holds one or two chains. Each runs `Input -> your blocks -> Output` and
 can split into parallel lanes and rejoin at any point. Blocks are dragged in
 from a palette, reordered by dragging, and removed by dragging them out; the
-chain opens a gap to receive an item and closes up behind one that leaves.
+chain opens a gap to receive an item and closes up behind one that leaves. The
+NAM blocks are the gear in your own model library — one per make and model,
+named after it, with that gear's captures in its model drop-down — beside the
+device's effects that don't need a capture ([docs/ASSETS.md](docs/ASSETS.md),
+"The palette's NAM blocks").
 
 ## Build
 

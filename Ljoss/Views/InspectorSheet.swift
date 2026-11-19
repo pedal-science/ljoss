@@ -84,9 +84,9 @@ struct InspectorSheet: View {
 
                 assetSection(for: block)
 
-                if spec.params.isEmpty {
+                if spec.params.isEmpty && spec.gearModels.isEmpty {
                     Section { Text("No parameters.").foregroundStyle(.secondary) }
-                } else {
+                } else if !spec.params.isEmpty {
                     Section("Parameters") {
                         ForEach(spec.params) { param in
                             ParamRow(
@@ -146,30 +146,39 @@ struct InspectorSheet: View {
     /// network client.
     @ViewBuilder
     private func assetSection(for block: Block) -> some View {
+        let spec = Catalogue.resolve(block.componentID)
         let needed: [AssetKind] = block.componentID.hasPrefix(DocumentDecoder.enginePrefix)
             ? Array(Set(DocumentDecoder.fileParams(String(block.componentID.dropFirst(DocumentDecoder.enginePrefix.count))).values)).sorted { $0.rawValue < $1.rawValue }
             : BlockMappings.mapping(for: block.componentID)?.requiredAssets ?? []
         if let session, session.connection.isOnline, !needed.isEmpty {
+            // A gear block's picker is its own gear's captures, not the device's whole library:
+            // the block is "one piece of gear", and the drop-down chooses which capture of it.
+            let isGear = !spec.gearModels.isEmpty
             Section {
                 ForEach(needed, id: \.self) { kind in
-                    assetPicker(kind, for: block, library: session.assets.list(for: kind))
+                    let available = session.assets.list(for: kind)
+                    let library = isGear ? available.filter { spec.gearModels.contains($0.id) } : available
+                    assetPicker(kind, for: block, library: library, isGear: isGear)
                 }
             } header: {
-                Text("Device")
+                Text(isGear ? "Capture" : "Device")
             } footer: {
-                Text("Loaded from the device. A rig names these by id, so it means the same thing on any device that has them.")
+                Text(isGear
+                     ? "The captures of this gear that the pedal has. A rig names one by id, so it means the same thing on any device that has it."
+                     : "Loaded from the device. A rig names these by id, so it means the same thing on any device that has them.")
             }
         }
     }
 
     @ViewBuilder
-    private func assetPicker(_ kind: AssetKind, for block: Block, library: [EngineAsset]) -> some View {
+    private func assetPicker(_ kind: AssetKind, for block: Block, library: [EngineAsset],
+                             isGear: Bool = false) -> some View {
         if library.isEmpty {
-            LabeledContent(kind.noun.capitalized) {
-                Text("None installed").foregroundStyle(.secondary)
+            LabeledContent(isGear ? "Model" : kind.noun.capitalized) {
+                Text(isGear ? "None on this pedal" : "None installed").foregroundStyle(.secondary)
             }
         } else {
-            Picker(kind.noun.capitalized, selection: Binding(
+            Picker(isGear ? "Model" : kind.noun.capitalized, selection: Binding(
                 get: { block.values[kind.valueKey]?.optionValue ?? "" },
                 set: { chosen in
                     editor.rig.mutateBlock(id: block.id) { $0.values[kind.valueKey] = .option(chosen) }
@@ -177,7 +186,9 @@ struct InspectorSheet: View {
             )) {
                 Text("Choose\u{2026}").tag("")
                 ForEach(library) { asset in
-                    Text(asset.group.map { "\($0) / \(asset.name ?? asset.id)" } ?? asset.id)
+                    Text(isGear
+                         ? (asset.name ?? asset.id)
+                         : (asset.group.map { "\($0) / \(asset.name ?? asset.id)" } ?? asset.id))
                         .tag(asset.id)
                 }
             }

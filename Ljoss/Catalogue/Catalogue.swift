@@ -9,6 +9,10 @@ struct ComponentSpec: Identifiable, Hashable, Sendable {
     var sources: Set<SourceKind>
     var symbol: String
     var params: [ParamSpec]
+    /// A NAM gear block's captures, as the pedal's library ids. Empty for every other block.
+    /// The inspector's model picker is this list and not the device's whole library, and a
+    /// block added from the palette starts on the first of them.
+    var gearModels: [String]
 
     init(
         _ id: String,
@@ -17,7 +21,8 @@ struct ComponentSpec: Identifiable, Hashable, Sendable {
         _ category: ComponentCategory,
         _ sources: [SourceKind],
         _ symbol: String,
-        _ params: [ParamSpec]
+        _ params: [ParamSpec],
+        gearModels: [String] = []
     ) {
         self.id = id
         self.name = name
@@ -26,6 +31,7 @@ struct ComponentSpec: Identifiable, Hashable, Sendable {
         self.sources = Set(sources)
         self.symbol = symbol
         self.params = params
+        self.gearModels = gearModels
     }
 
     func suits(_ source: SourceKind) -> Bool { sources.contains(source) }

@@ -7,6 +7,9 @@ import SwiftUI
 /// root means dragging from tray to canvas is the same code path as reordering.
 struct PaletteTray: View {
     @Environment(RigEditor.self) private var editor
+    /// The pedal's blocks are a global (`ActiveBlocks`); its revision is what tells this view they
+    /// changed, when the pedal's model listing or the library's scan changes the gear blocks.
+    @Environment(PedalFleet.self) private var fleet
     @Binding var source: SourceKind
     @State private var category: ComponentCategory?
     @State private var query: String = ""
@@ -27,6 +30,7 @@ struct PaletteTray: View {
     }
 
     var body: some View {
+        let _ = fleet.blocksVersion
         VStack(alignment: .leading, spacing: 10) {
             headerRow
             categoryRow

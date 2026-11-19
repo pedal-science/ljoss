@@ -61,6 +61,10 @@ final class AssetEntryRecord {
     var name: String
     var make: String
     var model: String?
+    /// The capture's own `gear_type` and `tone_type`; optional so a store an older build
+    /// wrote opens without them and the next scan fills them.
+    var gearType: String?
+    var toneType: String?
     var architecture: String?
     var sampleRate: Double?
     var channels: Int?
@@ -71,6 +75,8 @@ final class AssetEntryRecord {
     /// Optional, so a store an older build wrote opens with it empty (SwiftData's lightweight
     /// migration) and the next scan fills it.
     var sha256: String?
+    /// The `NAMSniff` that read the file; optional for the same reason as `sha256`.
+    var sniffVersion: Int?
 
     init(_ entry: AssetEntry) {
         id = entry.id
@@ -80,6 +86,8 @@ final class AssetEntryRecord {
         name = entry.name
         make = entry.make
         model = entry.model
+        gearType = entry.gearType
+        toneType = entry.toneType
         architecture = entry.architecture
         sampleRate = entry.sampleRate
         channels = entry.channels
@@ -88,14 +96,17 @@ final class AssetEntryRecord {
         modified = entry.modified
         addedAt = entry.addedAt
         sha256 = entry.sha256
+        sniffVersion = entry.sniffVersion
     }
 
     var value: AssetEntry {
         AssetEntry(rootID: rootID, relative: relative,
                    kind: AssetKind(rawValue: kindRaw) ?? .model,
-                   name: name, make: make, model: model, architecture: architecture,
+                   name: name, make: make, model: model,
+                   gearType: gearType, toneType: toneType, architecture: architecture,
                    sampleRate: sampleRate, channels: channels, frames: frames,
-                   size: size, modified: modified, addedAt: addedAt, sha256: sha256)
+                   size: size, modified: modified, addedAt: addedAt, sha256: sha256,
+                   sniffVersion: sniffVersion)
     }
 
     /// Take everything but the identity from `entry`.
@@ -104,6 +115,8 @@ final class AssetEntryRecord {
         name = entry.name
         make = entry.make
         model = entry.model
+        gearType = entry.gearType
+        toneType = entry.toneType
         architecture = entry.architecture
         sampleRate = entry.sampleRate
         channels = entry.channels
@@ -112,6 +125,7 @@ final class AssetEntryRecord {
         modified = entry.modified
         addedAt = entry.addedAt
         sha256 = entry.sha256
+        sniffVersion = entry.sniffVersion
     }
 }
 

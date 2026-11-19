@@ -22,6 +22,7 @@ sources=(
   "$root"/Ljoss/Catalogue/Catalogue.swift
   "$root"/Ljoss/Catalogue/CatalogueData.swift
   "$root"/Ljoss/Catalogue/Templates.swift
+  "$root"/Ljoss/Catalogue/NamGear.swift
   "$root"/Ljoss/Engine/EngineDocument.swift
   "$root"/Ljoss/Engine/BlockMapping.swift
   "$root"/Ljoss/Engine/DocumentEncoder.swift
@@ -57,6 +58,7 @@ sources=(
   "$root"/Tests/CostTests.swift
   "$root"/Tests/EditTests.swift
   "$root"/Tests/AssetTests.swift
+  "$root"/Tests/NamGearTests.swift
   "$root"/Tests/AssetStoreTests.swift
   "$root"/Tests/LocalEngineTests.swift
   "$root"/Tests/ExportTests.swift

@@ -9,6 +9,7 @@ struct NAMInfo: Equatable, Sendable {
     var make: String?
     var model: String?
     var gearType: String?
+    var toneType: String?
 }
 
 /// What a `.wav` file's header says.
@@ -20,10 +21,11 @@ struct WAVInfo: Equatable, Sendable {
 
 /// Reading a file's own description, boundedly.
 ///
-/// This is a **sniff, not a parse**, and it is the same sniff the daemon's registry
-/// does (`namchain/src/assets/registry.cpp`): for a `.nam`, the keys we want found in
-/// the front of the file and, for the rate, in the tail; for a `.wav`, its chunk
-/// headers found in the first few kilobytes. A model's weights are megabytes of JSON
+/// This is a **sniff, not a parse**: for a `.nam`, the keys we want found in the front of
+/// the file and, for the rate, in the tail; for a `.wav`, its chunk headers found in the
+/// first few kilobytes. It started as the daemon's sniff (`namchain/src/assets/registry.cpp`)
+/// and reads one more window than the daemon does: a container's own metadata, which is what
+/// carries `gear_make` and `gear_model`, sits after its submodels near the end of the file. A model's weights are megabytes of JSON
 /// numbers, so parsing every file whole would make a scan of a real library cost
 /// seconds and hundreds of megabytes — and nothing functional depends on any of it,
 /// because it is *loading* a model that decides whether it is usable.
@@ -38,12 +40,23 @@ enum NAMSniff {
     /// the same file the same way, including the fields each of them gives up on.
     static let prefixBytes = 16 * 1024
     static let tailBytes = 1024
+    /// A `SlimmableContainer` puts its own `metadata` — the one with `gear_make` and
+    /// `gear_model` — after its submodels, near the end of the file, while the first
+    /// `metadata` in the file belongs to a submodel and has neither. The tail is read
+    /// for it when the front did not answer; larger than `tailBytes` because that
+    /// metadata can carry a capture's training settings.
+    static let tailMetadataBytes = 64 * 1024
     static let wavHeaderBytes = 4 * 1024
 
     /// The architecture whose container is an impulse response rather than a model:
     /// the reference core's `Linear` model is a convolution, and namchain's registry
     /// accepts a `.nam` in an IR root for exactly that reason.
     static let irArchitecture = "Linear"
+
+    /// Bumped when what this sniff reads changes, so a library scanned by an older build is read
+    /// once more instead of keeping answers the new one would not give. 2: a container's own
+    /// metadata, and `gear_type` and `tone_type`.
+    static let version = 2
 
     // MARK: - .nam
 
@@ -58,12 +71,23 @@ enum NAMSniff {
         if let front = text(prefix: url, limit: prefixBytes) {
             info.architecture = stringField("architecture", in: front)
             info.sampleRate = numberField("sample_rate", in: front)
-            if let metadata = jsonObject(named: "metadata", in: front) {
-                info.name = string(metadata["name"])
-                info.make = string(metadata["gear_make"])
-                info.model = string(metadata["gear_model"])
-                info.gearType = string(metadata["gear_type"])
+            // A metadata object that has something to say, not simply the last one: a file can
+            // hold a nested `metadata` (a capture's training run) after the one it declares its
+            // gear in, and a container's own comes after its submodels'.
+            if let metadata = metadataObject(in: front) {
+                apply(metadata, to: &info)
             }
+        }
+
+        // In a container the front's metadata is a submodel's and has no gear fields; the
+        // container's own is near the end of the file. Look there rather than leave the gear
+        // unknown for every container in a library.
+        if info.make == nil || info.model == nil,
+           let tail = tailText(url: url, limit: tailMetadataBytes),
+           let metadata = metadataObject(in: tail.text,
+                                         startingAtOrAfter: tail.start >= UInt64(prefixBytes)
+                                             ? 0 : UInt64(prefixBytes) - tail.start) {
+            apply(metadata, to: &info)
         }
 
         if (info.sampleRate == nil || info.architecture == nil),
@@ -75,6 +99,15 @@ enum NAMSniff {
         if let rate = info.sampleRate, rate <= 0 { info.sampleRate = nil }
         if info.architecture?.isEmpty == true { info.architecture = nil }
         return info
+    }
+
+    /// Take from a metadata object the fields this build reads, keeping what is already known.
+    private static func apply(_ metadata: [String: Any], to info: inout NAMInfo) {
+        if info.name == nil { info.name = string(metadata["name"]) }
+        if info.make == nil { info.make = string(metadata["gear_make"]) }
+        if info.model == nil { info.model = string(metadata["gear_model"]) }
+        if info.gearType == nil { info.gearType = string(metadata["gear_type"]) }
+        if info.toneType == nil { info.toneType = string(metadata["tone_type"]) }
     }
 
     // MARK: - .wav
@@ -139,13 +172,24 @@ enum NAMSniff {
     }
 
     private static func text(tail url: URL, limit: Int) -> String? {
+        tailText(url: url, limit: limit)?.text
+    }
+
+    /// The last `limit` bytes of the file, and where in the file they start.
+    ///
+    /// The start is what lets a caller tell a key that the front window already saw from
+    /// one that is only here: a metadata object whose start was in the front is one the
+    /// front could not finish, and reading it again from the tail would turn a truncated
+    /// file's half object into a full one.
+    private static func tailText(url: URL, limit: Int) -> (text: String, start: UInt64)? {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
         guard let size = try? handle.seekToEnd() else { return nil }
         let want = min(UInt64(limit), size)
-        guard (try? handle.seek(toOffset: size - want)) != nil,
+        let start = size - want
+        guard (try? handle.seek(toOffset: start)) != nil,
               let body = try? handle.read(upToCount: Int(want)) else { return nil }
-        return String(decoding: body, as: UTF8.self)
+        return (String(decoding: body, as: UTF8.self), start)
     }
 
     // MARK: - The JSON out of the window
@@ -236,6 +280,36 @@ enum NAMSniff {
                 }
             }
             at = text.index(after: at)
+        }
+        return nil
+    }
+
+    /// The metadata fields this build reads. A `metadata` object with none of them is somebody
+    /// else's: a submodel's, or a training run's.
+    private static let wantedMetadata = ["name", "gear_make", "gear_model", "gear_type", "tone_type"]
+
+    /// The last complete `metadata` object in `text` that actually says something, or nil.
+    ///
+    /// Searched backwards, because the top-level `metadata` of a container comes after its
+    /// submodels'. An object that parses but carries none of the fields above is passed over —
+    /// the real file has a nested training `metadata` after the top-level one, and taking the
+    /// last that parses would pick the training run and lose the gear. Then the same brace
+    /// matcher the front uses, so a window that cut the object reports nothing rather than half.
+    ///
+    /// `startingAtOrAfter` is an offset in `text`, for a window that is not the start of the file:
+    /// an occurrence before it was the front window's to read, and is skipped so a truncated
+    /// object is not completed from the bytes after it.
+    private static func metadataObject(in text: String, startingAtOrAfter: UInt64 = 0) -> [String: Any]? {
+        var end = text.endIndex
+        while let found = text.range(of: "\"metadata\"", options: .backwards,
+                                     range: text.startIndex..<end) {
+            let offset = UInt64(text[text.startIndex..<found.lowerBound].utf8.count)
+            if offset >= startingAtOrAfter,
+               let object = jsonObject(named: "metadata", in: String(text[found.lowerBound...])),
+               wantedMetadata.contains(where: { object[$0] != nil }) {
+                return object
+            }
+            end = found.lowerBound
         }
         return nil
     }

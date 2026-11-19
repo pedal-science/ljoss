@@ -227,6 +227,9 @@ final class PedalSession: Identifiable {
     private func refreshFiles() async {
         if let listing = try? await client.get("/library/models", as: PedalFileListing.self) { models = listing.files }
         if let listing = try? await client.get("/library/irs", as: PedalFileListing.self) { irs = listing.files }
+        // The palette's NAM blocks are the library's gear the pedal has, so a new listing can change
+        // them even when the templates did not.
+        onBlocks?()
     }
 
     // MARK: - pedald's events
@@ -314,15 +317,27 @@ final class PedalSession: Identifiable {
         redecode()
     }
 
-    private func redecode() {
+    func redecode() {
         guard let document else { return }
-        let fresh = DocumentDecoder.decode(document, templates: templates)
+        let fresh = adoptingGearBlocks(DocumentDecoder.decode(document, templates: templates))
         if fresh != decoded { decoded = fresh }
         // The engine edits against this, unless it can't be drawn (and so isn't edited).
         if fresh.problem == nil {
             engine.adopt(rig: fresh.rig, identity: fresh.identity, document: EngineDocument(json: document), seq: seq)
         } else {
             engine.forgetDocument()
+        }
+    }
+
+    /// A lone `nc.nam` node whose model is one of the palette's gear captures is drawn as that
+    /// gear's block, not as a bare NAM node: the block is the library's, and the pedal only stores
+    /// the node. Everything else is left exactly as decoded, so the document still round-trips.
+    private func adoptingGearBlocks(_ decoded: DecodedRig) -> DecodedRig {
+        // `ActiveBlocks` is the selected pedal's: another pedal's rig must not take its gear names.
+        guard isShown, ActiveBlocks.shared.isActive else { return decoded }
+        return DocumentDecoder.adoptingGear(decoded) { model in
+            guard let id = ActiveBlocks.shared.gearComponentID(forModel: model) else { return nil }
+            return (id, Catalogue.resolve(id).name)
         }
     }
 

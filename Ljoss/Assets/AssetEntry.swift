@@ -66,6 +66,11 @@ struct AssetEntry: Codable, Hashable, Sendable, Identifiable {
     /// The brand, guessed by `MakeHeuristics` when the file did not say.
     var make: String
     var model: String?
+    /// The capture's own `metadata.gear_type` and `metadata.tone_type`: what the thing is
+    /// (amp, amp_cab, full-rig, pedal) and what voice it has. Used to put a model in the
+    /// right palette category when the palette offers the library's own gear.
+    var gearType: String?
+    var toneType: String?
     var architecture: String?
     var sampleRate: Double?
     var channels: Int?
@@ -79,6 +84,10 @@ struct AssetEntry: Codable, Hashable, Sendable, Identifiable {
     /// over with the rest while its size and date don't change. What a pedal's file is compared by
     /// (D17, O8: identical content anywhere counts as present). Nil until it has been read.
     var sha256: String? = nil
+    /// The `NAMSniff` that read this file. A file whose size and date are unchanged is carried
+    /// over unread only when it was read by the current sniff, so a reader fix reaches files
+    /// nothing else has touched (`docs/ASSETS.md`).
+    var sniffVersion: Int? = nil
 
     /// Identity is *where the file sits in the library*, not where the filesystem
     /// happens to mount it: a container path that changes between launches would

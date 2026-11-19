@@ -145,7 +145,7 @@ enum AssetScan {
                 // Carried over unread while nothing about the file has changed; an entry from before
                 // files were hashed is read once more, for its hash.
                 if let cached = previousByID[id], cached.size == size, cached.modified == modified,
-                   cached.sha256 != nil {
+                   cached.sha256 != nil, cached.sniffVersion == NAMSniff.version {
                     outcome.entries.append(cached)
                     continue
                 }
@@ -174,6 +174,7 @@ enum AssetScan {
                                  size: Int, modified: Date, addedAt: Date) -> AssetEntry {
         var entry = read(url: url, relative: relative, rootID: rootID, size: size, modified: modified, addedAt: addedAt)
         entry.sha256 = sha256(of: url)
+        entry.sniffVersion = NAMSniff.version
         return entry
     }
 
@@ -198,7 +199,7 @@ enum AssetScan {
             return AssetEntry(rootID: rootID, relative: relative, kind: .ir,
                               name: stem,
                               make: MakeHeuristics.make(claimed: nil, fileStem: stem, directories: directories),
-                              model: nil, architecture: nil,
+                              model: nil, gearType: nil, toneType: nil, architecture: nil,
                               sampleRate: info?.sampleRate, channels: info?.channels, frames: info?.frames,
                               size: size, modified: modified, addedAt: addedAt)
         }
@@ -208,7 +209,8 @@ enum AssetScan {
                           kind: info.architecture == NAMSniff.irArchitecture ? .ir : .model,
                           name: info.name ?? stem,
                           make: MakeHeuristics.make(claimed: info.make, fileStem: stem, directories: directories),
-                          model: info.model, architecture: info.architecture,
+                          model: info.model, gearType: info.gearType, toneType: info.toneType,
+                          architecture: info.architecture,
                           sampleRate: info.sampleRate, channels: nil, frames: nil,
                           size: size, modified: modified, addedAt: addedAt)
     }

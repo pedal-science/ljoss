@@ -99,7 +99,7 @@ honest target, using 8 of those 18 types:
 
 | Catalogue | Engine |
 | --- | --- |
-| the 11 amps | `nc.nam` + `fx.amp.tonestack` |
+| the 11 amps | `nc.nam` + `fx.amp.tonestack` (mapped for rigs that already hold one; the palette offers the library's gear blocks instead, [ASSETS.md](ASSETS.md#the-palettes-nam-blocks)) |
 | the 5 cabs | `fx.cab.ir` |
 | `eq.parametric`, `eq.vocalair` | `fx.eq.bands` |
 | `eq.tilt` | `fx.eq.tilt` |

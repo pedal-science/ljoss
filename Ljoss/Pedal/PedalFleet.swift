@@ -121,13 +121,38 @@ final class PedalFleet {
         request = .compareFiles(id)
     }
 
+    /// The local library, which is where a NAM capture's gear comes from. The palette's NAM blocks
+    /// are one per make and model among the models the selected pedal also has (`NamGear`).
+    private(set) var assetEntries: [AssetEntry] = []
+
+    /// Bumped whenever `ActiveBlocks` is rebuilt. `ActiveBlocks` is a plain global, so the palette
+    /// reads this to know its blocks changed — a pedal's models arriving, or a library scan.
+    private(set) var blocksVersion = 0
+
+    /// Told the library's list by the window when it has scanned or rescanned.
+    func setAssetEntries(_ entries: [AssetEntry]) {
+        guard entries != assetEntries else { return }
+        assetEntries = entries
+        installBlocks()
+    }
+
     /// The selected pedal's blocks become the palette's, the inspector's and the encoder's (`ActiveBlocks`).
     private func installBlocks() {
-        if let pedal = selected, !pedal.templates.isEmpty || !pedal.schema.isEmpty {
-            ActiveBlocks.shared.install(templates: pedal.templates, schema: pedal.schema)
+        guard let pedal = selected else {
+            ActiveBlocks.shared.clear()
+            blocksVersion &+= 1
+            return
+        }
+        let gear = NamGear.groups(entries: assetEntries, pedalModels: pedal.models)
+        if !pedal.templates.isEmpty || !pedal.schema.isEmpty || !gear.isEmpty {
+            ActiveBlocks.shared.install(templates: pedal.templates, schema: pedal.schema, gear: gear)
         } else {
             ActiveBlocks.shared.clear()
         }
+        blocksVersion &+= 1
+        // A rig opened before the pedal's model listing (or the library's scan) arrived was drawn
+        // without the gear blocks; now there are some, draw it again.
+        selected?.redecode()
     }
 
     private func remember(_ info: PedalInfo, host: String) {
