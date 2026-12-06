@@ -44,13 +44,15 @@ final class TunerModel {
     @ObservationIgnored private var lastFrame: Date?
     @ObservationIgnored private var client: EngineClient?
     @ObservationIgnored private var watching = false
+    @ObservationIgnored private var pedalOwned = false
 
     // MARK: - Lifecycle
 
     /// Called when a connection comes up and again after a reconnect, so the two never disagree
     /// about whether there is a device to ask.
-    func start(using client: EngineClient, supported: Bool) {
+    func start(using client: EngineClient, supported: Bool, pedalOwned: Bool = false) {
         self.client = client
+        self.pedalOwned = pedalOwned
         isSupported = supported
         failure = nil
         // An engine without the tuner is not a failure: its button is disabled, and that is said
@@ -126,13 +128,21 @@ final class TunerModel {
     private func refresh() async {
         guard let client else { return }
         do {
-            let reply = try await client.call(PlainRequest("rig.state"), expecting: StateResponse.self)
+            let fresh: TunerReading
+            if pedalOwned {
+                let reply = try await client.callRaw(PlainRequest("engine.tuner"))
+                fresh = TunerReading.decodingPedal(reply)
+            } else {
+                let reply = try await client.call(PlainRequest("rig.state"), expecting: StateResponse.self)
+                fresh = TunerReading.decoding(reply)
+            }
+            guard self.client === client, watching, !Task.isCancelled else { return }
             failure = nil
-            let fresh = TunerReading.decoding(reply)
             // Only when what the panel draws changed: `blocks` moves every block, and assigning an
             // equal reading would redraw the view thirty times a second for nothing.
             if fresh != reading { reading = fresh }
         } catch {
+            guard self.client === client, watching, !Task.isCancelled else { return }
             failure = (error as? EngineTransportError)?.message
                 ?? (error as? EngineFailure)?.message
                 ?? String(describing: error)

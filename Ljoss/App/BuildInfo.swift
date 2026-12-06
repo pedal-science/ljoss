@@ -42,10 +42,10 @@ struct PedalCommands: Commands {
 
     var body: some Commands {
         CommandGroup(replacing: .undoRedo) {
-            Button("Undo") { Task { await fleet.selected?.undo() } }
+            Button("Undo") { fleet.selected?.undo() }
                 .keyboardShortcut("z")
                 .disabled(!(fleet.selected?.canUndo ?? false))
-            Button("Redo") { Task { await fleet.selected?.redo() } }
+            Button("Redo") { fleet.selected?.redo() }
                 .keyboardShortcut("z", modifiers: [.command, .shift])
                 .disabled(!(fleet.selected?.canRedo ?? false))
         }

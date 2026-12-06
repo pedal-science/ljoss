@@ -102,17 +102,29 @@ struct ApplyRequest: EngineRequest {
     /// The document sequence this edit was made against. If the pedal has moved on, it is refused as
     /// `conflict` and nothing changes.
     var ifSeq: Int?
+    var ifLoad: String?
+    var live: LiveDocument?
 
-    init(document: EngineDocument, tag: String? = nil, ifSeq: Int? = nil) {
+    init(document: EngineDocument, tag: String? = nil, ifSeq: Int? = nil, ifLoad: String? = nil,
+         live: LiveDocument? = nil) {
         self.document = document
         self.tag = tag
         self.ifSeq = ifSeq
+        self.ifLoad = ifLoad
+        self.live = live
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, method, document, tag
+        case id, method, document, tag, live
         case ifSeq = "if_seq"
+        case ifLoad = "if_load"
     }
+}
+
+struct LiveDocument: Encodable, Sendable {
+    let request: Int
+    let permit: Int
+    var dismiss: Int? = nil
 }
 
 struct MuteRequest: EngineRequest {
@@ -121,24 +133,88 @@ struct MuteRequest: EngineRequest {
     var mute: Bool
     /// Optional for a one-chain document and **required** when there are several.
     var chain: String?
+    var ifLoad: String? = nil
+    var live: LiveDocument? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case id, method, mute, chain, live
+        case ifLoad = "if_load"
+    }
 }
 
-/// `set_param` ops for one chain, applied all-or-nothing. This app sends nothing else
-/// in a patch: a parameter the engine ramps, streamed while its control moves
-/// (`EngineEdits`). Every other edit goes as a whole document.
+struct TunerRequest: EngineRequest {
+    var id = ""
+    let method = "engine.tuner"
+    var on: Bool
+    var muted: Bool
+    var live: LiveDocument
+    var ifTunerRevision: Int? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case id, method, on, muted, live
+        case ifTunerRevision = "if_tuner_revision"
+    }
+}
+
+/// A patch names one chain unless a guarded batch names each operation's chain.
 struct PatchRequest: EngineRequest {
     var id: String = ""
     let method = "rig.patch"
-    /// Always named. It may be left out for a one-chain document, but this app sends
-    /// every chain, hidden ones included, so which one a patch is for is never a guess.
-    var chain: String
+    var chain: String?
     var ops: [PatchOp]
     var tag: String?
+    var ifLoad: String?
+    var live: LivePatch?
 
-    init(chain: String, ops: [PatchOp], tag: String? = nil) {
+    init(chain: String?, ops: [PatchOp], tag: String? = nil, ifLoad: String? = nil, live: LivePatch? = nil) {
         self.chain = chain
         self.ops = ops
         self.tag = tag
+        self.ifLoad = ifLoad
+        self.live = live
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, method, chain, ops, tag, live
+        case ifLoad = "if_load"
+    }
+}
+
+struct LivePatch: Encodable, Sendable {
+    var request: Int
+    var permit: Int
+    var gesture: Int
+    var sample: Int
+    var begin: Bool
+}
+
+struct LivePermitRequest: EngineRequest {
+    var id = ""
+    let method = "rig.live.permit"
+    var ifLoad: String
+    var ifSeq: Int
+    var ttlMs: Int
+
+    enum CodingKeys: String, CodingKey {
+        case id, method
+        case ifLoad = "if_load", ifSeq = "if_seq", ttlMs = "ttl_ms"
+    }
+}
+
+struct LivePermitResponse: Decodable, Sendable {
+    var permit: Int
+}
+
+struct LiveOutcomeRequest: EngineRequest {
+    var id = ""
+    let method = "rig.live.outcomes"
+    var engineRunId: String
+    var connection: Int
+    var request: Int
+
+    enum CodingKeys: String, CodingKey {
+        case id, method, connection, request
+        case engineRunId = "engine_run_id"
     }
 }
 
@@ -178,6 +254,8 @@ struct PatchOp: Encodable, Sendable, Hashable {
     var target: ParamTarget
     var param: String
     var value: Double
+    /// Only set on each member of a guarded cross-chain batch.
+    var chain: String?
     /// Set for a `bypass` op instead of a `set_param`.
     var bypass: Bool?
 
@@ -195,12 +273,13 @@ struct PatchOp: Encodable, Sendable, Hashable {
         self.bypass = bypass
     }
 
-    private enum CodingKeys: String, CodingKey { case op, node, element, param, value, bypass }
+    private enum CodingKeys: String, CodingKey { case op, node, element, param, value, bypass, chain }
 
     /// Exactly one of `node` and `element`: the engine refuses an op that gives both.
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(bypass == nil ? "set_param" : "bypass", forKey: .op)
+        try container.encodeIfPresent(chain, forKey: .chain)
         switch target {
         case .node(let id): try container.encode(id, forKey: .node)
         case .element(let element): try container.encode(element, forKey: .element)
@@ -226,6 +305,7 @@ struct EngineHello: Decodable, Sendable, Hashable {
     var authenticated: Bool?
     /// This connection's number, which every event's `origin` uses.
     var connection: Int?
+    var engineRunId: String?
 
     func has(_ feature: String) -> Bool { features?.contains(feature) ?? false }
 }
@@ -354,6 +434,12 @@ struct EngineStatus: Decodable, Sendable, Hashable {
     var audibleGeneration: Int?
     var transitionActive: Bool?
     var mute: Bool?
+    struct TunerState: Decodable, Sendable, Hashable {
+        var on: Bool
+        var muted: Bool
+        var revision: Int?
+    }
+    var tuner: TunerState?
     var xruns: Int?
     var maxChains: Int?
     var failedNodes: Int?
@@ -736,6 +822,7 @@ struct SchemaNode: Decodable, Sendable {
 struct SchemaParam: Decodable, Sendable {
     var id: String
     var rampable: Bool?
+    var targets: [JSONValue]?
     var name: String?
     /// `number`, `option`, `bool` or `string`.
     var kind: String?

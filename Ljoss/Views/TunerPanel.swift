@@ -21,7 +21,7 @@ struct TunerPanel: View {
 
     private var reading: TunerReading { session.tuner.reading }
     private var strobe: TunerStrobe { session.tuner.strobe }
-    private var muted: Bool { session.tunerMuted }
+    private var muted: Bool { session.pedalOwnsTuner ? reading.muted : session.tunerMuted }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -128,7 +128,7 @@ struct TunerPanel: View {
     private var switchRow: some View {
         HStack(spacing: 8) {
             Button {
-                Task { await session.setTunerMuted(!muted) }
+                session.setTunerMuted(!muted)
             } label: {
                 Label(muted ? "Muted" : "Audible",
                       systemImage: muted ? "speaker.slash" : "speaker.wave.2")
@@ -138,7 +138,8 @@ struct TunerPanel: View {
             .tint(muted ? .secondary : .orange)
             .help(muted ? "Open the tuner's switch: the rig is audible while the display carries on"
                         : "Close the switch: the tuner mutes the rig")
-            .disabled(!session.tuner.isSupported || !reading.running)
+            .disabled(!session.tuner.isSupported || !reading.running
+                      || (session.pedalOwnsTuner && !session.documentEditReady))
             Spacer()
         }
     }

@@ -25,6 +25,18 @@ struct InspectorSheet: View {
                 case nil:                ContentUnavailableView("Nothing Selected", systemImage: "hand.tap")
                 }
             }
+            .disabled(editsPedal && (session?.parameterEditsPaused == true || session?.documentEditPending == true))
+            .safeAreaInset(edge: .top) {
+                if editsPedal, let session, session.parameterEditsPaused || session.liveNotice != nil {
+                    Label(session.parameterEditsPaused ? "Edits paused · waiting for pedal state" : session.liveNotice ?? "",
+                          systemImage: "info.circle")
+                        .font(.callout)
+                        .foregroundStyle(.orange)
+                        .padding(8)
+                        .frame(maxWidth: .infinity)
+                        .background(.regularMaterial)
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
@@ -92,6 +104,9 @@ struct InspectorSheet: View {
                             ParamRow(
                                 spec: param,
                                 notSent: notSentReason(param.id, of: block),
+                                guardedChange: guardedChange { rig, value in
+                                    rig.mutateBlock(id: id) { $0.values[param.id] = .number(value) }
+                                },
                                 value: Binding(
                                     get: { block.values[param.id] ?? param.defaultValue },
                                     set: { v in editor.rig.mutateBlock(id: id) { $0.values[param.id] = v } }
@@ -232,6 +247,11 @@ struct InspectorSheet: View {
                         ParamRow(
                             spec: param,
                             notSent: isConnected ? ioReason(param.id, isInput: isInput) : nil,
+                            guardedChange: guardedChange { rig, value in
+                                guard let at = rig.chains.firstIndex(where: { $0.id == chainID }) else { return }
+                                if isInput { rig.chains[at].input.values[param.id] = .number(value) }
+                                else { rig.chains[at].output.values[param.id] = .number(value) }
+                            },
                             value: Binding(
                                 get: { node.values[param.id] ?? param.defaultValue },
                                 set: { v in
@@ -312,6 +332,12 @@ struct InspectorSheet: View {
                 ForEach(Array(section.lanes.enumerated()), id: \.element.id) { index, lane in
                     Section("Lane \(index + 1)") {
                         LabeledSlider(title: "Level", unit: "dB", range: -60...12,
+                                      guardedChange: guardedChange { rig, value in
+                                          guard let at = rig.address(ofElement: id) else { return }
+                                          rig.mutateLane(containerOfParallel: at.container, parallelID: id, laneIndex: index) {
+                                              $0.level = value
+                                          }
+                                      },
                                       value: laneBinding(path, id, index, \.level))
                         if !editsPedal {
                         VStack(alignment: .leading, spacing: 4) {
@@ -394,6 +420,13 @@ struct InspectorSheet: View {
             }
         )
     }
+
+    private func guardedChange(_ edit: @escaping (inout Rig, Double) -> Void) -> ((UUID, Double) -> Bool)? {
+        guard editsPedal, let session else { return nil }
+        return { token, value in
+            session.changeParameter(value, token: token) { edit(&$0, value) }
+        }
+    }
 }
 
 // MARK: - Parameter rows
@@ -403,6 +436,7 @@ struct ParamRow: View {
     /// Why this control will not reach the device, when it will not. A knob that
     /// looks live and is not is the one thing this integration is written to avoid.
     var notSent: String? = nil
+    var guardedChange: ((UUID, Double) -> Bool)? = nil
     @Binding var value: ParamValue
 
     var body: some View {
@@ -426,6 +460,7 @@ struct ParamRow: View {
                 title: spec.name,
                 unit: spec.unit,
                 range: lo...hi,
+                guardedChange: guardedChange,
                 value: Binding(
                     get: { value.doubleValue ?? lo },
                     set: { value = .number($0) }
@@ -437,6 +472,7 @@ struct ParamRow: View {
                 unit: spec.unit,
                 range: lo...hi,
                 step: step,
+                guardedChange: guardedChange,
                 value: Binding(
                     get: { value.doubleValue ?? lo },
                     set: { value = .number($0) }
@@ -465,13 +501,22 @@ struct LabeledSlider: View {
     var unit: String?
     let range: ClosedRange<Double>
     var step: Double?
+    var guardedChange: ((UUID, Double) -> Bool)? = nil
     @Binding var value: Double
+    @Environment(EngineSession.self) private var session: EngineSession?
+    @State private var token: UUID?
+    @State private var dragging = false
+    @State private var documentPreview: Double?
+
+    private var preview: Double? {
+        documentPreview ?? token.flatMap { session?.parameterPreview($0) }
+    }
 
     private var display: String {
         let magnitude = max(abs(range.lowerBound), abs(range.upperBound))
         let text = magnitude >= 100
-            ? String(format: "%.0f", value)
-            : String(format: "%.1f", value)
+            ? String(format: "%.0f", preview ?? value)
+            : String(format: "%.1f", preview ?? value)
         return unit.map { "\(text) \($0)" } ?? text
     }
 
@@ -483,16 +528,62 @@ struct LabeledSlider: View {
                 Text(display)
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
+                if preview != nil {
+                    Image(systemName: "hourglass")
+                        .accessibilityLabel("Pending pedal confirmation")
+                }
             }
             .font(.subheadline)
 
             if let step {
-                Slider(value: $value, in: range, step: step)
+                Slider(value: sliderValue, in: range, step: step, onEditingChanged: editingChanged)
             } else {
-                Slider(value: $value, in: range)
+                Slider(value: sliderValue, in: range, onEditingChanged: editingChanged)
             }
         }
         .padding(.vertical, 4)
         .frame(minHeight: Metrics.minTouchTarget)
+        .onDisappear {
+            documentPreview = nil
+            editingChanged(false)
+        }
+    }
+
+    private var sliderValue: Binding<Double> {
+        Binding(get: { preview ?? value }, set: { newValue in
+            guard let guardedChange, let session else {
+                value = newValue
+                return
+            }
+            let gesture = dragging ? token ?? UUID() : UUID()
+            if !dragging {
+                token = gesture
+                session.beginParameterGesture(gesture)
+            }
+            if !guardedChange(gesture, newValue) {
+                if session.supportsLiveDocuments && dragging {
+                    documentPreview = newValue
+                } else {
+                    value = newValue
+                }
+            }
+            if !dragging { session.endParameterGesture(gesture) }
+        })
+    }
+
+    private func editingChanged(_ editing: Bool) {
+        guard guardedChange != nil, let session, editing != dragging else { return }
+        dragging = editing
+        if editing {
+            let gesture = UUID()
+            token = gesture
+            session.beginParameterGesture(gesture)
+        } else if let token {
+            session.endParameterGesture(token)
+            if let candidate = documentPreview {
+                documentPreview = nil
+                if !session.parameterEditsPaused { value = candidate }
+            }
+        }
     }
 }

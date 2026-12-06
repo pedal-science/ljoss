@@ -144,14 +144,15 @@ actor EngineClient {
     // MARK: - Calling
 
     func call<Response: Decodable & Sendable>(_ request: some EngineRequest,
-                                              expecting: Response.Type) async throws -> Response {
+                                              expecting: Response.Type,
+                                              timeout: Duration? = nil) async throws -> Response {
         var request = request
         counter += 1
         let id = String(counter)
         request.id = id
 
         let framed = try frame(request)
-        let body = try await transmit(framed, waitingFor: id)
+        let body = try await transmit(framed, waitingFor: id, timeout: timeout)
 
         let envelope = try decode(EngineEnvelope.self, from: body)
         if !envelope.ok { throw envelope.error ?? EngineFailure(code: "bad_request", message: "refused") }
@@ -160,12 +161,12 @@ actor EngineClient {
 
     /// A call whose answer is read as JSON exactly as sent: `rig.get`, whose document's keys are
     /// engine parameter names that the snake-case decoder would rename.
-    func callRaw(_ request: some EngineRequest) async throws -> JSONValue {
+    func callRaw(_ request: some EngineRequest, timeout: Duration? = nil) async throws -> JSONValue {
         var request = request
         counter += 1
         let id = String(counter)
         request.id = id
-        let body = try await transmit(try frame(request), waitingFor: id)
+        let body = try await transmit(try frame(request), waitingFor: id, timeout: timeout)
         let envelope = try decode(EngineEnvelope.self, from: body)
         if !envelope.ok { throw envelope.error ?? EngineFailure(code: "bad_request", message: "refused") }
         guard let reply = JSONValue.parse(body) else { throw EngineTransportError.malformed("not JSON") }
@@ -180,17 +181,18 @@ actor EngineClient {
         return EngineFraming.frame(body)
     }
 
-    private func transmit(_ framed: Data, waitingFor id: String) async throws -> Data {
+    private func transmit(_ framed: Data, waitingFor id: String, timeout: Duration?) async throws -> Data {
         guard let connection else { throw ended ?? EngineTransportError.notConnected }
 
         return try await withCheckedThrowingContinuation { continuation in
             // Registered before the bytes leave, because the reply can come back
             // before `send`'s completion handler runs.
-            let timeout = Task { [weak self] in
-                try? await Task.sleep(for: Self.replyTimeout)
+            let deadline = Task { [weak self] in
+                do { try await Task.sleep(for: timeout ?? Self.replyTimeout) }
+                catch { return }
                 await self?.giveUp(on: id)
             }
-            pending[id] = Waiting(continuation: continuation, timeout: timeout)
+            pending[id] = Waiting(continuation: continuation, timeout: deadline)
 
             connection.send(content: framed, completion: .contentProcessed { [self] error in
                 guard let error else { return }

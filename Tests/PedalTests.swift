@@ -45,9 +45,36 @@ func testPedalEventsDecode() {
           "pedal: an event this build doesn't know is kept by name")
     check(PedalEvent.decode(SSEEvent(id: nil, name: "running", data: "[1]")) == nil,
           "pedal: an event whose data is the wrong shape is dropped")
+    let offer = PedalEvent.decode(SSEEvent(id: nil, name: "selection",
+                                         data: #"{"permit":"token","load_id":"run:1","bank_revision":"bank-1","ttl_ms":250}"#))
+    check(offer == .selection(PedalSelectionOffer(permit: "token", loadID: "run:1", bankRevision: "bank-1", ttlMs: 250)),
+          "pedal: selection offers are scoped to a load and expire")
 
     let saved = PedalEvent.decode(SSEEvent(id: nil, name: "saved", data: "{\"rig\": \"Bob\", \"seq\": 4}"))
     check(saved == .saved(PedalSaved(rig: "Bob", seq: 4)), "pedal: saved")
+    let scopedSave = PedalEvent.decode(SSEEvent(id: nil, name: "saved",
+                                               data: #"{"rig":"Bob","seq":4,"load_id":"run:2"}"#))
+    check(scopedSave == .saved(PedalSaved(rig: "Bob", seq: 4, loadID: "run:2")),
+          "pedal: a save acknowledgement identifies its load")
+    let recovered = PedalEvent.decode(SSEEvent(id: nil, name: "running",
+                                               data: #"{"load_id":"run:3","recovery":"unverified"}"#))
+    if case let .running(running)? = recovered {
+        check(running.loadID == "run:3" && running.recovery == "unverified",
+              "pedal: playback recovery is tied to its load")
+    } else {
+        check(false, "pedal: playback recovery decodes")
+    }
+    let pendingRoute = """
+    {"output_bypass":{"requested":true,"active":false,"render_route":"rig",
+    "engine_run_id":"run-1","revision":2,"resolved_revision":1,"expired":false}}
+    """
+    if case let .running(running)? = PedalEvent.decode(SSEEvent(id: nil, name: "running", data: pendingRoute)) {
+        check(running.outputBypass?.pending == true && running.outputBypass?.available == false
+              && running.outputBypass?.active == false,
+              "pedal: requested bypass stays pending until renderer confirmation")
+    } else {
+        check(false, "pedal: output bypass decodes")
+    }
 }
 
 private func action(_ json: String) -> PedalAction? {
@@ -64,7 +91,7 @@ func testPedalActionsSayWhatCausedThem() {
     let app = action("""
     {"cause": {"source": "app", "client": "rigpa"}, "action": {"action": "bypass", "on": true}, "result": {"ok": true}}
     """)
-    check(app?.describe() == "Rigpa → bypass on", "cause: an app, named by its client")
+    check(app?.describe() == "Rigpa → requested dry bypass", "cause: an app, named by its client")
 
     let block = action("""
     {"cause": {"source": "midi", "label": "CC 20"}, "action": {"action": "block", "element": "E1"},
@@ -146,7 +173,7 @@ func testEngineEventsParse() {
      "document": {"name": "Crunch", "chains": [{"id": "c", "input_channel": 0,
        "nodes": [{"id": "g", "type": "nc.gain", "gain_db": -3}]}]}}
     """#.utf8)
-    guard case .replaced(let seq, let why, let name, let document, let origin)? = EngineEvent.parse(replaced) else {
+    guard case .replaced(let seq, let why, let name, let document, let origin, _)? = EngineEvent.parse(replaced) else {
         check(false, "events: rig.replaced parses"); return
     }
     check(seq == 12 && why == "switch" && name == "Crunch", "events: rig.replaced's fields")
@@ -160,7 +187,7 @@ func testEngineEventsParse() {
       {"chain": "c", "node": "g", "param": "gain_db", "value": 6, "seq": 13, "origin": {"client": "rigpa"}},
       {"chain": "c", "node": null, "param": "level", "value": 0.5, "seq": 13}]}
     """#.utf8)
-    guard case .params(let values)? = EngineEvent.parse(params) else { check(false, "events: rig.params parses"); return }
+    guard case .params(let values, _)? = EngineEvent.parse(params) else { check(false, "events: rig.params parses"); return }
     check(values.count == 2 && values[0].origin.client == "rigpa" && values[1].node == nil,
           "events: values, their origin, and runtime state with no node")
     let moved = document!.applying(values)

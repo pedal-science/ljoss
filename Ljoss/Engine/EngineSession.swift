@@ -1,15 +1,8 @@
 import Foundation
 import Observation
 
-// The app's view of the device.
-//
-// Three things it is deliberately not. It is **not** part of the rig: connection,
-// health and generation never touch `Rig`, because writing them into the document
-// would mark every rig modified and thrash the library's 400 ms autosave. It is
-// **not** a mirror of the engine: this app owns the document and `rig.get` is a
-// diagnostic, so nothing is ever rehydrated from the device. And it is **not**
-// synchronous: a reply is an acknowledgement, and what the device is actually
-// hearing is `audible_generation` catching up with `generation`.
+// The app's view of the pedal's running document and connection. A guarded
+// parameter has a pending preview until the pedal confirms its applied value.
 //
 // How an edit reaches the device depends on what the engine does with it
 // (`EngineEdits`). A control whose parameter the engine ramps is **streamed** as it
@@ -113,6 +106,9 @@ final class EngineSession {
     /// The document sequence this app last saw: from the engine's replies and from what the pedal
     /// says. A structural edit carries it as `if_seq`.
     @ObservationIgnored private(set) var knownSeq: Int?
+    private(set) var loadID: String?
+    @ObservationIgnored private var confirmedRig: Rig?
+    @ObservationIgnored private var confirmedDocument: EngineDocument?
 
     /// The tag an edit carries now (`gesture:<uuid>`), so the pedal makes one gesture one undo step.
     @ObservationIgnored var tagProvider: (() -> String?)?
@@ -156,7 +152,7 @@ final class EngineSession {
     /// diffed against, and an encode with the node compared against a baseline without it would
     /// make every edit structural and kill the ramp path.
     private func encode(_ rig: Rig) -> EncodeResult {
-        DocumentEncoder.encode(rig, tuner: tunerVisible, tunerMute: tunerMuted, identity: identity)
+        DocumentEncoder.encode(rig, tuner: tunerVisible && !pedalOwnsTuner, tunerMute: tunerMuted, identity: identity)
     }
 
     /// What the pedal is playing, as it said (D17, O7): the document edits are compared against, the
@@ -165,6 +161,8 @@ final class EngineSession {
     /// a structural one is refused if the pedal moved on meanwhile (`if_seq`).
     func adopt(rig: Rig, identity: DocumentIdentity, document: EngineDocument?, seq: Int?) {
         if let seq { knownSeq = max(knownSeq ?? seq, seq) }
+        confirmedRig = rig
+        confirmedDocument = document
         guard applying == 0, debounce == nil, sender == nil, pending.isEmpty else { return }
         self.identity = identity
         latest = rig
@@ -177,6 +175,9 @@ final class EngineSession {
         identity = nil
         latest = nil
         baseline = nil
+        confirmedRig = nil
+        confirmedDocument = nil
+        if supportsLiveParameters { suspendLiveParameters() }
     }
 
     private func noteSeq(_ seq: Int?) {
@@ -236,6 +237,40 @@ final class EngineSession {
     /// In the background nothing is polled, and nothing is retried either.
     @ObservationIgnored private var paused = false
 
+    private static let permitDuration = Duration.milliseconds(250)
+    private static let permitRefreshInterval = Duration.milliseconds(80)
+    private static let permitRenewalWindow = Duration.milliseconds(110)
+    private var liveEdits = LiveParameterEdits()
+    private(set) var liveFeedbackReady = false
+    private(set) var liveNotice: String?
+    @ObservationIgnored private var livePermit: LiveParameterEdits.Permit?
+    @ObservationIgnored private var outcomeCursor: Int?
+    @ObservationIgnored private var feedbackEpoch = 0
+    @ObservationIgnored private var liveFeedback: Task<Void, Never>?
+    @ObservationIgnored private var renewingPermit = false
+    @ObservationIgnored private var leaseExpiry: Task<Void, Never>?
+    @ObservationIgnored private var liveDispatch: Task<Void, Never>?
+    @ObservationIgnored private var outcomeWait: Task<Void, Never>?
+    @ObservationIgnored private var outcomeQuery: Task<Void, Never>?
+    @ObservationIgnored private var outputRequestInFlight = false
+    @ObservationIgnored private var tunerOpening: (LiveDocument, ContinuousClock.Instant, EngineClient)?
+    @ObservationIgnored private var liveGate = StreamGate(interval: EngineSession.streamInterval)
+    private var liveDocument: LiveOutcomeRequest?
+
+    private var supportsLiveParameters: Bool { !ownsDocument && hello?.has("live_params") == true }
+    var supportsLiveDocuments: Bool { !ownsDocument && hello?.has("live_documents") == true }
+    var supportsLiveSelection: Bool { !ownsDocument && hello?.has("live_selection") == true }
+    var pedalOwnsTuner: Bool { hello?.has("pedal_tuner") == true }
+    var supportsLiveHistory: Bool { !ownsDocument && hello?.has("live_history") == true }
+    var parameterEditsPaused: Bool { supportsLiveParameters && !liveFeedbackReady }
+    var documentEditPending: Bool { liveDocument != nil }
+    var documentEditReady: Bool {
+        liveFeedbackReady && !documentEditPending && applying == 0 && liveEdits.inFlight == nil
+            && !liveEdits.hasWaiting && livePermit.map {
+                $0.load == loadID && $0.seq == knownSeq && $0.deadline > .now
+            } == true
+    }
+
     init(settings: EngineSettings = EngineSettingsStore.load(), clientName: String? = nil) {
         self.settings = settings
         self.clientName = clientName
@@ -269,23 +304,29 @@ final class EngineSession {
         listen(to: client)
 
         do {
-            hello = try await client.connect()
+            let negotiated = try await client.connect()
+            guard self.client === client else { return }
+            hello = negotiated
             connection = .online
             attempts = 0
             if isRetrying { isRetrying = false }
             lastFailure = nil
             // The catalogue is small and static except for the library-backed
             // options, so one fetch per connection is the documented story.
-            assets = (try? await client.call(AssetsRequest(refresh: false),
-                                             expecting: AssetsResponse.self)) ?? AssetsResponse()
+            let available = (try? await client.call(AssetsRequest(refresh: false),
+                                                    expecting: AssetsResponse.self)) ?? AssetsResponse()
+            guard self.client === client else { return }
+            assets = available
             // What the engine ramps. A device that does not say gets every edit as a whole
             // document: slower to hear and a rebuild each time, but never wrong.
             if hello?.has("schema") == true,
                let schema = try? await client.call(PlainRequest("engine.schema"),
                                                    expecting: SchemaResponse.self) {
+                guard self.client === client else { return }
                 if hello?.has("smooth_params") == true { catalogue = EngineCatalogue(schema: schema) }
                 listener?(.schema(schema.nodes ?? []))
             }
+            guard self.client === client else { return }
             startPolling()
             // The meters, only if this engine says it measures levels: an older one is not a
             // broken one, and `start` says so once rather than refusing every 50 ms.
@@ -295,8 +336,9 @@ final class EngineSession {
             // document the engine would refuse -- which would leave the rig playing while the
             // screen said it was muted.
             tuner.start(using: client,
-                        supported: (hello?.has("node_state") ?? false)
-                            && catalogue?.types.contains(DocumentEncoder.tunerNodeType) == true)
+                        supported: pedalOwnsTuner || ((hello?.has("node_state") ?? false)
+                            && catalogue?.types.contains(DocumentEncoder.tunerNodeType) == true),
+                        pedalOwned: pedalOwnsTuner)
             // The panel may still be open from before the drop: `close` stops the poller, and
             // nothing else would start it again.
             if tunerVisible { tuner.setWatching(true) }
@@ -307,6 +349,8 @@ final class EngineSession {
                 _ = try? await client.call(subscribeRequest, expecting: EmptyResponse.self)
             }
             await readRig(using: client)
+            guard self.client === client else { return }
+            startLiveFeedback()
             // Only a caller that owns its document sends it (the scripted demo). Nothing else
             // overwrites what the pedal is playing (D17: "my document wins" is gone).
             if ownsDocument, let latest { await apply(latest) }
@@ -330,23 +374,49 @@ final class EngineSession {
     // MARK: - Events
 
     private var subscribeRequest: SubscribeRequest {
-        SubscribeRequest(events: subscription, minIntervalMs: 50, echo: false, documents: true)
+        let followsMotion = supportsLiveParameters && subscription.contains("params")
+        return SubscribeRequest(events: followsMotion ? subscription + ["outcomes"] : subscription,
+                                minIntervalMs: followsMotion ? 0 : 50, echo: followsMotion, documents: true)
     }
 
     /// Change what the engine sends: a pedal on screen wants every value as it moves, one in the
     /// list only what it is playing and how it is. Sent at once when connected, and on every connect.
     func setSubscription(_ events: [String]) async {
         guard events != subscription else { return }
+        suspendLiveParameters()
+        liveFeedback?.cancel()
+        liveFeedback = nil
         subscription = events
         guard connection.isOnline, let client, hello?.has("events") == true else { return }
         _ = try? await client.call(subscribeRequest, expecting: EmptyResponse.self)
+        guard self.client === client, subscription == events else { return }
+        if events.contains("params") {
+            await readRig(using: client)
+            startLiveFeedback()
+        }
     }
 
     /// Read the running document and say so. Also what a `resync` asks for.
     private func readRig(using client: EngineClient) async {
-        guard let reply = try? await client.callRaw(PlainRequest("rig.get")),
+        guard let reply = try? await client.callRaw(PlainRequest("rig.get"),
+                                                   timeout: supportsLiveParameters ? .milliseconds(350) : nil),
               self.client === client, let document = reply["document"] else { return }
-        listener?(.rig(document, seq: reply["seq"]?.int))
+        let seq = reply["seq"]?.int
+        if let seq, let knownSeq, seq < knownSeq { return }
+        let load = reply["load_id"]?.string
+        if let loadID, load != loadID { suspendLiveParameters() }
+        loadID = load
+        if let cursor = reply["outcome_cursor"]?.int { outcomeCursor = max(outcomeCursor ?? cursor, cursor) }
+        listener?(.rig(document, seq: seq))
+        if let seq { liveEdits.observe(seq) }
+        if let request = liveEdits.inFlight,
+           request.connection != hello?.connection || request.run != hello?.engineRunId {
+            lookupOutcome(using: client)
+        }
+        if let request = liveDocument,
+           request.connection != hello?.connection || request.engineRunId != hello?.engineRunId {
+            lookupOutcome(using: client)
+        }
     }
 
     /// One task per client, reading its events in the order they came.
@@ -356,9 +426,10 @@ final class EngineSession {
             for await event in client.events {
                 guard let self, self.client === client else { return }
                 if event == .resync {
+                    self.suspendLiveParameters()
                     await self.readRig(using: client)
                 } else {
-                    self.listener?(.event(event))
+                    await self.receive(event, using: client)
                 }
             }
         }
@@ -366,6 +437,14 @@ final class EngineSession {
 
     /// Let go of the connection and everything that belonged to it.
     private func close() {
+        tunerOpening = nil
+        suspendLiveParameters()
+        liveFeedback?.cancel(); liveFeedback = nil
+        outcomeWait?.cancel(); outcomeWait = nil
+        outcomeQuery?.cancel(); outcomeQuery = nil
+        loadID = nil
+        confirmedRig = nil
+        confirmedDocument = nil
         eventReader?.cancel(); eventReader = nil
         levels.stop()
         tuner.stop()
@@ -420,6 +499,9 @@ final class EngineSession {
     /// and a connection still wanted is tried again as soon as the app is back.
     func pause() {
         paused = true
+        suspendLiveParameters()
+        liveFeedback?.cancel()
+        liveFeedback = nil
         levels.pause()
         tuner.pause()
         poller?.cancel()
@@ -432,11 +514,12 @@ final class EngineSession {
         paused = false
         if connection.isOnline {
             if poller == nil { startPolling() }
+            startLiveFeedback()
             // The levels poller is not restarted here (a known gap, not a decision); the tuner's is,
             // because a panel that came back from the background showing a frozen note would be
             // read as one that is still hearing it.
             if tunerVisible, tuner.isWatching == false, let client {
-                tuner.start(using: client, supported: tuner.isSupported)
+                tuner.start(using: client, supported: tuner.isSupported, pedalOwned: pedalOwnsTuner)
                 tuner.setWatching(true)
             }
         } else if wantsConnection, connection != .connecting {
@@ -445,11 +528,287 @@ final class EngineSession {
         }
     }
 
+    // MARK: - Guarded live parameters
+
+    func beginParameterGesture(_ token: UUID) { liveEdits.begin(token) }
+    func endParameterGesture(_ token: UUID) { liveEdits.end(token) }
+    func parameterPreview(_ token: UUID) -> Double? { liveEdits.preview(for: token) }
+
+    /// True when this intent has been handled by the guarded path, including when it has expired.
+    func changeParameter(_ value: Double, token: UUID, editRig: (inout Rig) -> Void) -> Bool {
+        guard supportsLiveParameters else { return false }
+        guard liveEdits.hasGesture(token), !documentEditPending, applying == 0, debounce == nil, sender == nil,
+              let before = confirmedDocument, var candidate = confirmedRig,
+              let permit = livePermit, permit.deadline > .now else { return true }
+        editRig(&candidate)
+        guard let after = encode(candidate).document, let catalogue else { return true }
+        let batches = hello?.has("live_batches") == true
+        var controls: [LiveParameterEdits.Control] = []
+        switch EngineEdits.change(from: before, to: after, catalogue: catalogue) {
+        case .ramps(let edits) where batches || (edits.count == 1 && catalogue.guards(edits[0])):
+            guard let chain = edits.first?.chain, edits.count <= 16 else { return false }
+            if hello?.has("live_cross_chain") != true && edits.contains(where: { $0.chain != chain }) {
+                return false
+            }
+            for edit in edits {
+                guard let id = after.chains.first(where: { $0.id == edit.chain })?.nodes.first(where: { node in
+                    switch edit.target {
+                    case .node(let id): return node.id == id
+                    case .element(let element): return node.element == element && node.type == edit.type
+                    }
+                })?.id else { return true }
+                controls.append(.init(edit: edit, node: id))
+            }
+        case .none:
+            break
+        default:
+            return false
+        }
+        if let previous = liveEdits.controls(for: token) {
+            let keys = Set(previous.map(\.edit.key))
+            guard controls.allSatisfy({ keys.contains($0.edit.key) }) else {
+                liveEdits.interrupt(token)
+                return true
+            }
+            // Continue the same set even when a value returns to its confirmed position.
+            controls = previous.compactMap { control in
+                guard case .number(let number)? = after.chains.first(where: { $0.id == control.edit.chain })?
+                    .nodes.first(where: { $0.id == control.node })?.params[control.edit.param] else { return nil }
+                var updated = control
+                updated.edit.value = number
+                return updated
+            }
+            guard controls.count == previous.count else { return true }
+        }
+        liveEdits.enqueue(controls, value: value, token: token, permit: permit)
+        pumpLive()
+        return true
+    }
+
+    private func startLiveFeedback() {
+        guard liveFeedback == nil, supportsLiveParameters, !paused,
+              subscription.contains("params"), let client else { return }
+        liveFeedback = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.client === client else { return }
+                if self.subscription.contains("params") { await self.refreshLivePermit(using: client) }
+                do { try await Task.sleep(for: Self.permitRefreshInterval) }
+                catch { return }
+            }
+        }
+    }
+
+    private func refreshLivePermit(using client: EngineClient) async {
+        guard !renewingPermit, liveEdits.inFlight == nil, !documentEditPending else { return }
+        if let livePermit, livePermit.deadline > .now + Self.permitRenewalWindow,
+           !supportsLiveDocuments || liveEdits.hasWaiting || livePermit.seq == knownSeq { return }
+        renewingPermit = true
+        defer { renewingPermit = false }
+        if outcomeCursor == nil { await readRig(using: client) }
+        guard self.client === client, !Task.isCancelled, !paused, subscription.contains("params"),
+              outcomeCursor != nil, let seq = knownSeq, let load = loadID, confirmedDocument != nil else { return }
+        let epoch = feedbackEpoch
+        let deadline = ContinuousClock.now + Self.permitDuration
+        let request = LivePermitRequest(ifLoad: load, ifSeq: seq, ttlMs: 250)
+        guard let reply = try? await client.call(request, expecting: LivePermitResponse.self, timeout: .milliseconds(180)),
+              self.client === client, !Task.isCancelled, feedbackEpoch == epoch, deadline > .now else { return }
+        livePermit = .init(number: reply.permit, load: load, deadline: deadline, seq: seq)
+        liveFeedbackReady = true
+        leaseExpiry?.cancel()
+        leaseExpiry = Task { [weak self] in
+            do { try await Task.sleep(until: deadline, clock: .continuous) }
+            catch { return }
+            guard let self, self.livePermit?.number == reply.permit else { return }
+            self.suspendLiveParameters()
+        }
+        if liveDispatch == nil {
+            Task { [weak self] in self?.pumpLive() }
+        }
+    }
+
+    private func suspendLiveParameters() {
+        feedbackEpoch += 1
+        liveFeedbackReady = false
+        livePermit = nil
+        outcomeCursor = nil
+        liveDispatch?.cancel()
+        liveDispatch = nil
+        leaseExpiry?.cancel()
+        leaseExpiry = nil
+        liveEdits.suspend()
+        if supportsLiveParameters {
+            pending.removeAll()
+            sender?.cancel()
+            debounce?.cancel()
+            debounce = nil
+            debounced = nil
+        }
+    }
+
+    private func pumpLive() {
+        guard liveDispatch == nil, !renewingPermit, !documentEditPending, liveEdits.hasWaiting, liveEdits.inFlight == nil,
+              let livePermit, liveFeedbackReady,
+              let client, let run = hello?.engineRunId, let connection = hello?.connection else { return }
+        if livePermit.deadline <= .now + Self.permitRenewalWindow {
+            // Renew between applied samples so this connection doesn't advance the revision
+            // while its renewal is in flight. Queued samples retain their original permit.
+            liveDispatch = Task { [weak self] in
+                guard let self, self.client === client, !Task.isCancelled else { return }
+                await self.refreshLivePermit(using: client)
+                guard self.client === client, !Task.isCancelled else { return }
+                self.liveDispatch = nil
+                if let deadline = self.livePermit?.deadline, deadline > .now + Self.permitRenewalWindow {
+                    self.pumpLive()
+                }
+            }
+            return
+        }
+        let wait = liveGate.wait(at: .now)
+        liveDispatch = Task { [weak self] in
+            do { try await Task.sleep(for: wait) }
+            catch { return }
+            guard let self, self.client === client else { return }
+            self.liveDispatch = nil
+            guard self.liveFeedbackReady,
+                  let request = self.liveEdits.take(run: run, connection: connection, now: .now) else { return }
+            self.liveGate.sent(at: .now)
+            await self.sendLive(request, using: client)
+        }
+    }
+
+    private func sendLive(_ request: LiveParameterEdits.Request, using client: EngineClient) async {
+        outcomeWait?.cancel()
+        outcomeWait = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(330)) }
+            catch { return }
+            guard let self, self.client === client else { return }
+            self.lookupOutcome(using: client)
+        }
+        do {
+            let reply = try await client.callRaw(request.patch, timeout: .milliseconds(350))
+            guard self.client === client else { return }
+            if let outcome = LiveOutcome(reply), outcome.status != "queued" {
+                finishLive(request, outcome: outcome)
+            }
+        } catch let failure as EngineFailure {
+            guard self.client === client else { return }
+            if failure.code == "stale_load" || failure.code == "expired" { suspendLiveParameters() }
+            finishLive(request, message: failure.code == "superseded" ? "Another control took over." : failure.message)
+        } catch {
+            // A lost receipt does not tell us whether the renderer applied the request.
+            if self.client === client { lookupOutcome(using: client) }
+        }
+    }
+
+    private func lookupOutcome(using client: EngineClient) {
+        guard outcomeQuery == nil else { return }
+        let parameter = liveEdits.inFlight
+        guard let query = liveDocument ?? parameter.map({
+            LiveOutcomeRequest(engineRunId: $0.run, connection: $0.connection, request: $0.number)
+        }) else { return }
+        outcomeQuery = Task { [weak self] in
+            let reply = try? await client.callRaw(query, timeout: .milliseconds(350))
+            guard let self, self.client === client, !Task.isCancelled else { return }
+            self.outcomeQuery = nil
+            let message = "The pedal could not confirm what happened to the edit."
+            let terminal = reply.flatMap(LiveOutcome.init).flatMap { $0.status == "queued" ? nil : $0 }
+            if self.liveDocument?.request == query.request {
+                self.finishLiveDocument(query.request, using: client, outcome: terminal,
+                                        message: terminal == nil ? message : nil)
+            } else if let request = parameter, self.liveEdits.inFlight?.number == request.number,
+                      let outcome = terminal {
+                self.finishLive(request, outcome: outcome)
+            } else if let request = parameter, self.liveEdits.inFlight?.number == request.number {
+                self.suspendLiveParameters()
+                self.finishLive(request, message: message)
+            }
+        }
+    }
+
+    private func finishLive(_ request: LiveParameterEdits.Request, outcome: LiveOutcome? = nil, message: String? = nil) {
+        guard liveEdits.inFlight?.number == request.number else { return }
+        outcomeWait?.cancel()
+        outcomeWait = nil
+        let applied = outcome?.status == "applied"
+        let seq = applied && outcome?.load == loadID ? outcome?.seq : nil
+        liveEdits.finish(request, confirmedAt: seq, rejected: !applied)
+        if let knownSeq { liveEdits.observe(knownSeq) }
+        if let message { liveNotice = message }
+        else if applied { liveNotice = nil }
+        else if outcome?.load == loadID {
+            liveNotice = outcome?.status == "superseded" ? "Another control took over." : "The pedal did not apply the edit."
+        }
+        pumpLive()
+    }
+
+    private func receive(_ event: EngineEvent, using client: EngineClient) async {
+        switch event {
+        case .outcome(let outcome):
+            if let cursor = outcome.cursor, let previous = outcomeCursor, cursor > previous {
+                if cursor != previous + 1 {
+                    suspendLiveParameters()
+                    lookupOutcome(using: client)
+                } else {
+                    outcomeCursor = cursor
+                    if outcome.status == "applied", outcome.sourceClass == "performance", outcome.load == loadID {
+                        var interrupted = false
+                        for change in outcome.changes {
+                            if liveEdits.takeOver(change) { interrupted = true }
+                        }
+                        if interrupted {
+                            // The previous permit predates the physical claim. Keep the observations
+                            // and renew it so the next deliberate gesture can use the confirmed state.
+                            livePermit = nil
+                            liveFeedbackReady = false
+                            leaseExpiry?.cancel()
+                            leaseExpiry = nil
+                            Task { [weak self] in await self?.refreshLivePermit(using: client) }
+                        }
+                    }
+                }
+            }
+            if let request = liveEdits.inFlight, request.run == hello?.engineRunId,
+               request.connection == outcome.connection, request.number == outcome.request {
+                finishLive(request, outcome: outcome)
+            }
+            if let request = liveDocument, request.engineRunId == hello?.engineRunId,
+               request.connection == outcome.connection, request.request == outcome.request {
+                finishLiveDocument(request.request, using: client, outcome: outcome)
+            }
+        case .replaced(let seq, _, _, _, _, let load), .patched(let seq, _, _, _, _, let load):
+            if let seq, let knownSeq, seq <= knownSeq { return }
+            if supportsLiveParameters { suspendLiveParameters() }
+            loadID = load ?? loadID
+            listener?(.event(event))
+            if supportsLiveParameters && subscription.contains("params") { await readRig(using: client) }
+        case .params(let values, let load):
+            if let load, load != loadID { return }
+            let previous = knownSeq
+            let fresh = values.filter { value in
+                guard let previous, let seq = value.seq else { return true }
+                return seq > previous
+            }
+            guard !fresh.isEmpty else { return }
+            listener?(.event(.params(fresh, load: load)))
+            if let knownSeq { liveEdits.observe(knownSeq) }
+        case .mute, .tuner:
+            listener?(.event(event))
+            await refreshStatus()
+        default:
+            listener?(.event(event))
+        }
+    }
+
     // MARK: - Sending
 
     /// Called from `RigEditor.rig.didSet`, beside the library's own write: once per
     /// drop on the canvas, and at every step of a knob.
-    func rigDidChange(_ rig: Rig) {
+    func rigDidChange(_ rig: Rig, from before: Rig? = nil) {
+        if supportsLiveDocuments {
+            submitLiveDocument(rig, from: before)
+            return
+        }
+        guard !parameterEditsPaused else { return }
         latest = rig
         // Encoded even when offline, so the canvas can badge what this device could
         // not play before anyone tries to send it.
@@ -468,9 +827,96 @@ final class EngineSession {
         route(encoded)
     }
 
+    private func submitLiveDocument(_ rig: Rig, from before: Rig?) {
+        guard rig != confirmedRig else { return }
+        guard let before, before == confirmedRig else {
+            restoreConfirmedRig("The pedal changed while you were editing.")
+            return
+        }
+        guard documentEditReady, let client, let run = hello?.engineRunId, let connection = hello?.connection,
+              let load = loadID, let seq = knownSeq, let permit = livePermit else {
+            restoreConfirmedRig("The pedal is catching up. Try the edit again.")
+            return
+        }
+        var encoded = encode(rig)
+        encoded.refusals.append(contentsOf: channelRefusals(for: encoded))
+        refusals = encoded.refusals
+        guard let document = encoded.document, refusals.isEmpty else {
+            restoreConfirmedRig(refusals.first?.message ?? "This rig could not be edited.")
+            return
+        }
+        guard document != confirmedDocument else { return }
+
+        liveEdits.suspend()
+        costVerdicts.forget(rig.id)
+        let number = liveEdits.takeRequestNumber()
+        liveDocument = .init(engineRunId: run, connection: connection, request: number)
+        liveNotice = nil
+        let wire = ApplyRequest(document: document, tag: tag, ifSeq: seq, ifLoad: load,
+                                live: .init(request: number, permit: permit.number))
+        outcomeWait = Task { [weak self] in
+            do { try await Task.sleep(until: permit.deadline + .milliseconds(80), clock: .continuous) }
+            catch { return }
+            guard let self, self.client === client else { return }
+            self.lookupOutcome(using: client)
+        }
+        Task { [weak self] in
+            guard let self, self.client === client, self.liveDocument?.request == number else { return }
+            guard self.liveFeedbackReady, self.knownSeq == seq, self.loadID == load,
+                  permit.deadline > .now, !self.paused else {
+                self.finishLiveDocument(number, using: client, message: "The edit arrived too late.")
+                return
+            }
+            do {
+                let reply = try await client.callRaw(wire, timeout: .milliseconds(350))
+                guard self.client === client else { return }
+                if let outcome = LiveOutcome(reply), outcome.status != "queued" {
+                    self.finishLiveDocument(number, using: client, outcome: outcome)
+                }
+            } catch let failure as EngineFailure {
+                guard self.client === client, failure.code != "outcome_unknown" else { return }
+                self.finishLiveDocument(number, using: client, message: failure.message)
+            } catch {
+                // The lookup timer or a new connection resolves the original request.
+            }
+        }
+    }
+
+    private func restoreConfirmedRig(_ message: String) {
+        liveNotice = message
+        if let confirmedDocument { listener?(.rig(confirmedDocument.json, seq: knownSeq)) }
+    }
+
+    private func finishLiveDocument(_ number: Int, using client: EngineClient,
+                                    outcome: LiveOutcome? = nil, message: String? = nil) {
+        guard liveDocument?.request == number else { return }
+        liveDocument = nil
+        outcomeWait?.cancel()
+        outcomeWait = nil
+        suspendLiveParameters()
+        if let message { restoreConfirmedRig(message) }
+        else if outcome?.status == "applied" { liveNotice = nil }
+        else if outcome?.status == "superseded" { restoreConfirmedRig("Another control took over.") }
+        else if outcome?.status == "expired" { restoreConfirmedRig("The edit arrived too late.") }
+        else { restoreConfirmedRig(outcome?.message ?? "The pedal did not apply the edit.") }
+        Task { [weak self] in
+            guard let self, self.client === client else { return }
+            await self.readRig(using: client)
+            await self.refreshLivePermit(using: client)
+            if self.tunerNeedsPublish, self.liveFeedbackReady, let latest = self.latest {
+                self.tunerNeedsPublish = false
+                self.route(self.encode(latest))
+            }
+        }
+    }
+
     /// Re-send the whole document. The recovery path when the device and this app
     /// have drifted apart — another client, an operator's reload, a failed node.
     func resend() async {
+        guard ownsDocument || !supportsLiveParameters else {
+            if let client { await readRig(using: client) }
+            return
+        }
         guard let latest else { return }
         debounce?.cancel(); debounce = nil
         debounced = nil
@@ -480,7 +926,7 @@ final class EngineSession {
     /// Stream the change if the engine can ramp all of it. Otherwise send the whole
     /// document, once the rig has been still for `applyDebounce`.
     private func route(_ encoded: EncodeResult) {
-        guard connection.isOnline else { return }
+        guard connection.isOnline, !parameterEditsPaused else { return }
         if debounce == nil, applying == 0, let bypasses = bypasses(to: encoded) {
             sendBypasses(bypasses, reaching: encoded.document)
             return
@@ -507,6 +953,8 @@ final class EngineSession {
         guard let client, let document else { return }
         baseline = document
         let tag = self.tag
+        let load = loadID
+        let guarded = supportsLiveParameters
         applying += 1
         Task { [weak self] in
             defer { self?.applying -= 1 }
@@ -514,11 +962,14 @@ final class EngineSession {
                 for request in edits.requests {
                     var tagged = request
                     tagged.tag = tag
+                    tagged.ifLoad = load
+                    guard let self, self.client === client, !self.parameterEditsPaused else { return }
                     let reply = try await client.call(tagged, expecting: PatchResponse.self)
-                    self?.noteSeq(reply.seq)
+                    if !guarded { self.noteSeq(reply.seq) }
                 }
                 guard let self, self.client === client else { return }
-                self.listener?(.sent(document, seq: self.knownSeq))
+                if guarded { await self.readRig(using: client) }
+                else { self.listener?(.sent(document, seq: self.knownSeq)) }
             } catch let failure as EngineFailure {
                 self?.lastFailure = failure
                 self?.resynchronise()
@@ -565,6 +1016,10 @@ final class EngineSession {
     private func flush(using client: EngineClient) async {
         // A reconnect since this was scheduled has started over with its own state.
         guard self.client === client else { return }
+        if Task.isCancelled {
+            sender = nil
+            return
+        }
         await sendPending(using: client)
         guard self.client === client else { return }
         sender = nil
@@ -573,17 +1028,25 @@ final class EngineSession {
 
     /// Everything waiting, one patch per chain.
     private func sendPending(using client: EngineClient) async {
-        guard connection.isOnline else {
+        guard connection.isOnline, !parameterEditsPaused else {
             pending.removeAll()
             return
         }
         let tag = self.tag
+        let load = loadID
         for batch in pending.take() {
+            guard !Task.isCancelled, self.client === client, !parameterEditsPaused, load == loadID else { return }
             gate.sent(at: .now)
             do {
-                let reply = try await client.call(batch.request(tag: tag), expecting: PatchResponse.self)
-                noteSeq(reply.seq)
-                if let baseline { listener?(.sent(baseline, seq: knownSeq)) }
+                var request = batch.request(tag: tag)
+                request.ifLoad = load
+                let reply = try await client.call(request, expecting: PatchResponse.self)
+                guard self.client === client else { return }
+                if supportsLiveParameters { await readRig(using: client) }
+                else {
+                    noteSeq(reply.seq)
+                    if let baseline { listener?(.sent(baseline, seq: knownSeq)) }
+                }
                 if reply.kind == "structural" {
                     // The engine rebuilt for a parameter the schema says ramps. Streaming it
                     // would be a rebuild at every step, so it goes back to whole documents.
@@ -605,7 +1068,10 @@ final class EngineSession {
     private func resynchronise() {
         baseline = nil
         pending.removeAll()
-        if let latest { scheduleDocument(encode(latest).document) }
+        if !ownsDocument, let client {
+            suspendLiveParameters()
+            Task { await readRig(using: client) }
+        } else if let latest { scheduleDocument(encode(latest).document) }
     }
 
     // MARK: Whole documents
@@ -617,24 +1083,31 @@ final class EngineSession {
     /// change too. That is what lets a knob whose first step adds a node — a lane or
     /// output level leaving 0 dB — be heard 250 ms into the drag rather than after it.
     private func scheduleDocument(_ document: EngineDocument?) {
-        guard applying == 0 else { return }
+        guard applying == 0, !parameterEditsPaused else { return }
         if debounce != nil, let debounced, let document, let catalogue,
            EngineEdits.change(from: debounced, to: document, catalogue: catalogue) != .structural {
             return
         }
         debounced = document
+        let load = loadID
+        let seq = knownSeq
         debounce?.cancel()
         debounce = Task { [weak self] in
             try? await Task.sleep(for: Self.applyDebounce)
             guard !Task.isCancelled else { return }
-            await self?.debounceElapsed()
+            await self?.debounceElapsed(load: load, seq: seq)
         }
     }
 
-    private func debounceElapsed() async {
+    private func debounceElapsed(load: String?, seq: Int?) async {
         debounce = nil
         debounced = nil
         guard let latest else { return }
+        if supportsLiveParameters, (load != loadID || seq != knownSeq) {
+            listener?(.conflict)
+            if let client { await readRig(using: client) }
+            return
+        }
         // The rig may have come back within reach of ramps while it waited: a toggle
         // turned off again costs nothing.
         let encoded = encode(latest)
@@ -661,12 +1134,17 @@ final class EngineSession {
     /// what is charged for is the units: the models, the IRs and the node types — so the
     /// streamed path above needs no gate.
     private func apply(_ rig: Rig) async {
+        let base = (load: loadID, seq: knownSeq)
+        let target = client
+        guard !parameterEditsPaused else { return }
         if let document = encode(rig).document,
            let report = await cost(of: rig, document: document), report.isOver {
             return
         }
         applying += 1
-        await send(rig)
+        if target === client, !Task.isCancelled, !parameterEditsPaused {
+            await send(rig, load: base.load, seq: base.seq)
+        }
         applying -= 1
         guard applying == 0, connection.isOnline, let latest else { return }
         if tunerNeedsPublish {
@@ -717,7 +1195,7 @@ final class EngineSession {
     /// explain. Nil until it has been asked, and after an edit — see `rigDidChange`.
     func costReport(for rig: UUID) -> RigCostReport? { costVerdicts.known(rig) }
 
-    private func send(_ rig: Rig) async {
+    private func send(_ rig: Rig, load: String?, seq: Int?) async {
         guard let client, connection.isOnline else { return }
 
         var result = encode(rig)
@@ -733,18 +1211,20 @@ final class EngineSession {
             // Ramps still waiting go first. They are relative to what the engine holds
             // now, and one sent after the document would name what it replaced.
             await sendPending(using: client)
-            guard connection.isOnline else { return }
+            guard self.client === client, connection.isOnline, !parameterEditsPaused, !Task.isCancelled else { return }
 
             // Against what the pedal said it was playing: if another app changed it meanwhile, this is
             // refused as `conflict` and the pedal's own document is read again (D17's default).
             let applied = try await client.call(ApplyRequest(document: document, tag: tag,
-                                                             ifSeq: identity == nil ? nil : knownSeq),
+                                                             ifSeq: ownsDocument ? nil : seq, ifLoad: load),
                                                 expecting: ApplyResponse.self)
-            noteSeq(applied.seq)
+            guard self.client === client else { return }
+            if !supportsLiveParameters { noteSeq(applied.seq) }
             lastFailure = nil
             baseline = document
             baselineHidden = result.hiddenChainIDs
-            if identity != nil { listener?(.sent(document, seq: knownSeq)) }
+            if supportsLiveParameters { await readRig(using: client) }
+            else if identity != nil { listener?(.sent(document, seq: knownSeq)) }
 
             // A hidden chain is sent and then muted, visibly: `layout` is a viewing
             // preference, and a layout tap that silently changed what is audible is
@@ -759,7 +1239,7 @@ final class EngineSession {
         } catch let failure as EngineFailure {
             // A refusal is a normal answer: the connection stays open and the running
             // plan is untouched.
-            if failure.code == "conflict" {
+            if failure.code == "conflict" || failure.code == "stale_load" {
                 baseline = nil
                 listener?(.conflict)
                 await readRig(using: client)
@@ -807,8 +1287,27 @@ final class EngineSession {
         guard on != tunerVisible else { return }
         tunerVisible = on
         tuner.setWatching(on)
+        if pedalOwnsTuner {
+            if !on, let opening = tunerOpening, opening.1 > .now, client === opening.2 {
+                tunerOpening = nil
+                let request = liveEdits.takeRequestNumber()
+                let wire = TunerRequest(on: false, muted: status?.tuner?.muted ?? true,
+                                        live: .init(request: request, permit: opening.0.permit, dismiss: opening.0.request))
+                Task { [weak self] in
+                    await self?.dismissTunerOpening(wire, using: opening.2, deadline: opening.1)
+                }
+                return
+            }
+            if !on, outputRequestInFlight {
+                liveNotice = "The pedal could not confirm tuner dismissal."
+                return
+            }
+            if status?.tuner?.on == on { return }
+            requestPedalTuner(on: on, muted: status?.tuner?.muted ?? true, followsPanel: true)
+            return
+        }
         guard let latest else { return }
-        if applying > 0 {
+        if applying > 0 || documentEditPending {
             // A document is on its way: `scheduleDocument` will not start a second, so this goes
             // when that one lands (see `apply`).
             tunerNeedsPublish = true
@@ -817,10 +1316,42 @@ final class EngineSession {
         route(encode(latest))
     }
 
+    func dismissClosedPedalTuner() {
+        tunerOpening = nil
+        tunerVisible = false
+        tuner.setWatching(false)
+    }
+
     /// Stomp the tuner's switch. One `rig.patch` per chain, because a patch names the chain it
     /// applies to; the answer is `smooth`, so the node fades the pass-through and nothing rebuilds.
     /// A refusal puts the switch back where it was.
-    func setTunerMuted(_ muted: Bool) async {
+    func setTunerMuted(_ muted: Bool) {
+        if pedalOwnsTuner {
+            guard tuner.reading.running, status?.tuner?.on == true else { return }
+            tunerOpening = nil
+            requestPedalTuner(on: true, muted: muted, followsPanel: false)
+            return
+        }
+        Task { [weak self] in await self?.setLegacyTunerMuted(muted) }
+    }
+
+    private func requestPedalTuner(on: Bool, muted: Bool, followsPanel: Bool) {
+        guard let scope = outputScope() else { return }
+        let needsRevision = hello?.has("tuner_revision_guard") == true
+        let revision = needsRevision ? status?.tuner?.revision : nil
+        if needsRevision, revision == nil {
+            liveNotice = "The pedal is catching up. Try the tuner switch again."
+            return
+        }
+        Task { [weak self] in
+            guard let self, !followsPanel || self.tunerVisible == on else { return }
+            await self.submitOutputChange(scope, opensTuner: followsPanel && on) { live, _ in
+                TunerRequest(on: on, muted: muted, live: live, ifTunerRevision: revision)
+            }
+        }
+    }
+
+    private func setLegacyTunerMuted(_ muted: Bool) async {
         guard muted != tunerMuted, let latest, let client else { return }
         tunerMuted = muted
         for (index, chain) in latest.chains.enumerated() {
@@ -845,8 +1376,117 @@ final class EngineSession {
 
     func setMuted(_ muted: Bool, chain: String?) async {
         guard let client else { return }
-        _ = try? await client.call(MuteRequest(mute: muted, chain: chain), expecting: EmptyResponse.self)
-        await refreshStatus()
+        if !ownsDocument, hello?.has("live_mute") == true {
+            guard let scope = outputScope() else { return }
+            await submitOutputChange(scope) { live, load in
+                MuteRequest(mute: muted, chain: chain, ifLoad: load, live: live)
+            }
+        } else {
+            _ = try? await client.call(MuteRequest(mute: muted, chain: chain), expecting: EmptyResponse.self)
+            await refreshStatus()
+        }
+    }
+
+    private func dismissTunerOpening(_ wire: TunerRequest, using client: EngineClient,
+                                    deadline: ContinuousClock.Instant) async {
+        guard let run = hello?.engineRunId, let connection = hello?.connection else { return }
+        repeat {
+            guard self.client === client, !paused, !Task.isCancelled else { return }
+            if .now >= deadline { break }
+            do {
+                let receipt = try await client.callRaw(wire, timeout: .milliseconds(180))
+                if receipt["status"]?.string == "queued" {
+                    let query = LiveOutcomeRequest(engineRunId: run, connection: connection, request: wire.live.request)
+                    repeat {
+                        guard self.client === client, !Task.isCancelled else { return }
+                        let outcome = try await client.callRaw(query, timeout: .milliseconds(180))
+                        if let status = outcome["status"]?.string, status != "queued" {
+                            liveNotice = status == "applied" ? nil : "The pedal did not apply tuner dismissal."
+                            await refreshStatus()
+                            return
+                        }
+                        try? await Task.sleep(for: .milliseconds(10))
+                    } while .now < deadline + .milliseconds(80)
+                    liveNotice = "The pedal could not confirm tuner dismissal."
+                }
+                return
+            } catch let failure as EngineFailure where failure.code == "busy" {
+                try? await Task.sleep(for: .milliseconds(10))
+            } catch {
+                if self.client === client { liveNotice = "The pedal could not confirm tuner dismissal." }
+                return
+            }
+        } while .now < deadline
+        if self.client === client { liveNotice = "The tuner dismissal expired." }
+    }
+
+    private struct OutputScope {
+        let client: EngineClient
+        let permit: LiveParameterEdits.Permit
+        let run: String
+        let connection: Int
+    }
+
+    private func outputScope() -> OutputScope? {
+        guard let client, !outputRequestInFlight, !paused, documentEditReady,
+              let permit = livePermit, let run = hello?.engineRunId, let connection = hello?.connection else {
+            liveNotice = "The pedal is catching up. Try the output switch again."
+            return nil
+        }
+        return OutputScope(client: client, permit: permit, run: run, connection: connection)
+    }
+
+    private func submitOutputChange<Request: EngineRequest>(_ scope: OutputScope, opensTuner: Bool = false,
+                                                            _ build: (LiveDocument, String) -> Request) async {
+        let (client, permit) = (scope.client, scope.permit)
+        guard self.client === client, !Task.isCancelled, !outputRequestInFlight, !paused,
+              documentEditReady, permit.deadline > .now, permit.load == loadID, permit.seq == knownSeq else {
+            if self.client === client {
+                liveNotice = "The pedal is catching up. Try the output switch again."
+            }
+            return
+        }
+        outputRequestInFlight = true
+        defer { outputRequestInFlight = false }
+        let number = liveEdits.takeRequestNumber()
+        let live = LiveDocument(request: number, permit: permit.number)
+        if opensTuner, hello?.has("tuner_dismiss_open") == true {
+            tunerOpening = (live, permit.deadline, client)
+        }
+        let wire = build(live, permit.load)
+        let query = LiveOutcomeRequest(engineRunId: scope.run, connection: scope.connection, request: number)
+        let unknown = "The pedal could not confirm the output change."
+        do {
+            _ = try await client.callRaw(wire, timeout: .milliseconds(350))
+        } catch let failure as EngineFailure where failure.code != "outcome_unknown" {
+            if self.client === client {
+                if livePermit?.number == permit.number { livePermit = nil }
+                liveNotice = failure.message
+                if failure.code == "conflict" { await refreshStatus() }
+            }
+            return
+        } catch {
+            // The original request may have reached the renderer. Look up its outcome once
+            // its permit window has elapsed, without resending the write.
+        }
+        if livePermit?.number == permit.number { livePermit = nil }
+        let confirmBy = permit.deadline + .milliseconds(80)
+        repeat {
+            guard self.client === client, !Task.isCancelled else { return }
+            let reply = try? await client.callRaw(query, timeout: .milliseconds(180))
+            guard self.client === client else { return }
+            if let outcome = reply.flatMap(LiveOutcome.init), outcome.status != "queued" {
+                let cancelledOpening = opensTuner && !tunerVisible && outcome.status == "superseded"
+                liveNotice = outcome.status == "applied" || cancelledOpening ? nil
+                    : (outcome.message ?? "The output change expired or lost its target.")
+                await refreshStatus()
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(15))
+        } while .now < confirmBy
+        if self.client === client {
+            liveNotice = unknown
+        }
     }
 
     func refreshAssets() async {

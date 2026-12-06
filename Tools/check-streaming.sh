@@ -33,11 +33,13 @@ sources=(
   "$root"/Ljoss/Engine/EngineProtocol.swift
   "$root"/Ljoss/Engine/EngineFraming.swift
   "$root"/Ljoss/Engine/EngineEdits.swift
+  "$root"/Ljoss/Engine/LiveParameterEdits.swift
   "$root"/Ljoss/Engine/EngineClient.swift
   "$root"/Ljoss/Engine/EngineSettings.swift
   "$root"/Ljoss/Engine/LocalEnginePlan.swift
   "$root"/Ljoss/Store/AppDirectories.swift
   "$root"/Ljoss/Assets/AssetEntry.swift
+  "$root"/Ljoss/Assets/NAMSniff.swift
   "$root"/Ljoss/Engine/EngineLevels.swift
   "$root"/Ljoss/Engine/TunerModel.swift
   "$root"/Ljoss/Engine/TunerReading.swift
@@ -46,9 +48,14 @@ sources=(
   "$root"/Ljoss/Engine/EngineEvents.swift
   "$root"/Ljoss/Engine/DocumentDecoder.swift
   "$root"/Ljoss/Catalogue/Templates.swift
+  "$root"/Ljoss/Catalogue/NamGear.swift
   "$root"/Ljoss/Pedal/SSEParser.swift
   "$root"/Ljoss/Pedal/PedalProtocol.swift
   "$root"/Ljoss/Pedal/PedalClient.swift
+  "$root"/Ljoss/Pedal/KnownPedals.swift
+  "$root"/Ljoss/Pedal/PedalSession.swift
+  "$root"/Ljoss/Pedal/FileComparison.swift
+  "$root"/Ljoss/Pedal/RigMigration.swift
   "$root"/Tools/TestRigs.swift
   "$root"/Tools/CheckStreaming.swift
 )
@@ -63,4 +70,4 @@ fi
 (( needs_build )) && swiftc -swift-version 6 -O -o "$out" "${sources[@]}"
 
 # The token file's path, not its contents: an argument is visible to every process in `ps`.
-"$out" "$host" "$port" "$token_file"
+"$out" "$host" "$port" "$token_file" "${@:4}"

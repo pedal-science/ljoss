@@ -35,6 +35,7 @@ struct EngineCatalogue: Sendable, Equatable {
 
     /// Macro type ids. Their parameters are addressed by element (`ParamTarget`).
     private var macros: Set<String>
+    private var singleTarget: [String: Set<String>] = [:]
 
     init(rampable: [String: Set<String>], macros: Set<String>) {
         self.rampable = rampable
@@ -49,6 +50,9 @@ struct EngineCatalogue: Sendable, Equatable {
             rampable[node.id] = Set((node.params ?? []).filter { $0.rampable == true }.map(\.id))
         }
         self.init(rampable: rampable, macros: macros)
+        for node in schema.nodes ?? [] where node.kind == "macro" {
+            singleTarget[node.id] = Set((node.params ?? []).filter { $0.targets?.count == 1 }.map(\.id))
+        }
     }
 
     /// False for a type or parameter the schema does not list: an unknown is sent as a
@@ -58,6 +62,10 @@ struct EngineCatalogue: Sendable, Equatable {
     }
 
     func isMacro(_ type: String) -> Bool { macros.contains(type) }
+
+    func guards(_ edit: ParamEdit) -> Bool {
+        !isMacro(edit.type) || singleTarget[edit.type]?.contains(edit.param) == true
+    }
 
     /// Every type the engine's schema lists. Used for one question: whether a node type this app
     /// mounts around a view (`nc.tuner`) exists on this device at all, so its button can be

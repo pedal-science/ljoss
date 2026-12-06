@@ -186,15 +186,34 @@ A change pushed by anyone else (rigpa, a footswitch, another ljoss) is adopted t
 pushed, with the edited tree's encoding, matching nodes by id and connections as a set, and sorts
 the difference into three kinds:
 - **ramps** go as `rig.patch` `set_param`, as below;
-- **a bypass** goes as a `rig.patch` `bypass` op;
-- **anything structural** goes as `rig.apply` with `if_seq`, the sequence number of the document
-  it was made from. A stale one is refused as `conflict`; ljoss then reads the pedal's document
-  again, adopts it, and says so.
+- **block bypass and graph changes** use guarded `rig.apply` on engines with `live_documents`.
+  Compatibility peers use the existing bypass patch and document paths.
 
-Every edit is tagged `gesture:<uuid>`, and a new gesture starts after 0.8 s without an edit, so
-pedald makes one drag one undo step. The tag is how pedald tells an edit from a performance change,
-and saves the edit by itself: there is no Save button. What follows is the mechanism underneath,
-from before D17, and still how a ramp is paced.
+On an engine advertising `live_params`, a rampable numeric parameter with a single DSP target
+uses the guarded handoff. `live_batches` also covers a macro with several DSP targets and a
+gesture that changes several numeric parameters on one chain. `live_cross_chain` lets the app
+send a gesture across chains as one atomic batch. A slider holds a gesture identity
+from press to release. The value
+under the finger is shown as pending until the pedal confirms adoption. A mapped physical move
+ends that gesture and the slider follows the pedal. ljoss refreshes its permit so the player can
+start a deliberate gesture from the confirmed state. If feedback expires, ljoss pauses edits, discards unsent motion and reads a fresh
+snapshot before getting a new permit. A submitted request with a lost reply is queried by
+its original identity. The permit lasts 250 ms in this build, pending hardware measurements.
+[Guarded engine handoff](../../namchain/docs/daemon.md#guarded-live-parameter-handoff)
+
+For a graph edit, ljoss keeps the load, revision and permit from the confirmed view at the
+edit. Canvas drops and discrete controls submit immediately. A slider that needs a
+document edit previews locally and submits on release. The canvas shows that the edit is
+pending until the engine reports adoption or refusal. On refusal, ljoss displays the
+confirmed graph and reports why. A lost acknowledgement is looked up by its original
+request identity. The app reads the pedal to recover and discards the old intent.
+[Guarded structural handoff](../../namchain/docs/daemon.md#guarded-structural-document-edit)
+
+The gesture tag groups applied edits into one undo step. The engine classifies guarded changes
+as preset edits or performance adjustments, and pedald saves the complete applied edit. Engine
+builds without batching continue to use their existing patch path for macros with several targets.
+Run `python3 Tests/run-live-parameter-tests.py` against the
+workspace's built engine for the guarded path and the one-way feedback fixture.
 
 namchain has two paths for an edit. This app picks between them by what the engine
 will do with the edit, not by the kind of control (pedal.project's
@@ -205,12 +224,12 @@ will do with the edit, not by the kind of control (pedal.project's
   encodes to. When the only differences are numbers on parameters that
   `engine.schema` marks `rampable`, they go as `rig.patch` `set_param` ops while the
   control moves.
-- Patches go no more often than every 10 ms, with one in flight at a time. Whatever is
-  waiting when that time comes is sent, so the last value of a drag always arrives.
+- Patches go no more often than every 10 ms, with one in flight at a time. The newest
+  eligible waiting value for each control is sent. Expired and superseded samples are discarded.
 - The engine ramps each value inside its node, with no compile and no crossfade. It
   writes the value into its own document, so a later structural edit keeps it.
 
-**Anything else is the whole document**, once the rig has been still for 250 ms. That
+**On compatibility peers, anything else is the whole document**, once the rig has been still for 250 ms. That
 covers adding, removing or moving a block; picking a model, IR or slope; a bypass; the
 rig's name; and a layout.
 - It waits because a rebuild compiles a new plan, reloads and restarts every model in
@@ -231,8 +250,7 @@ comparison can't show to be a ramp is treated as structural.
 - If the engine answers a patch with `structural`, meaning it rebuilt for a parameter
   the schema said ramps, that parameter stops streaming for the rest of the
   connection. A disagreement then costs one rebuild, not one per step.
-- A refused patch leaves the engine unchanged, so the whole document is sent to bring
-  the two back in step.
+- After a refusal, a pedal view reads the current rig and shows the outcome.
 
 Not done yet: a bypass that ramps, which needs the engine to fade a node to its dry
 input without a rebuild. The edit history is the pedal's (`POST /undo`, `/redo`), shared by every

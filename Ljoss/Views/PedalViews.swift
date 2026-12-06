@@ -117,7 +117,7 @@ struct PedalSidebar: View {
         .sheet(item: $action) { action in
             if let pedal = fleet.selected {
                 switch action.kind {
-                case .rename: RenameRigSheet(pedal: pedal, rig: action.rig)
+                case .rename: RenameRigSheet(pedal: pedal, rig: action.rig, revision: action.revision)
                 case .banks, .new: BanksSheet(pedal: pedal)
                 }
             }
@@ -152,7 +152,7 @@ struct PedalRigsSection: View {
         Section {
             HStack {
                 Button {
-                    Task { await pedal.newRig(named: pedal.freeName("New Rig")) }
+                    pedal.newRig(named: pedal.freeName("New Rig"))
                 } label: { Label("New Rig", systemImage: "plus") }
                 Spacer()
                 Button("Banks…") { action = RigAction(kind: .banks) }
@@ -177,12 +177,18 @@ struct PedalRigsSection: View {
     }
 
     private func row(_ name: String) -> some View {
-        Button {
-            Task { await pedal.play(name) }
+        let entry = pedal.rigs.first(where: { $0.name == name })
+        let revision = entry?.revision
+        return Button {
+            pedal.play(name)
         } label: {
             HStack {
                 Text(name).lineLimit(1)
                 Spacer()
+                if pedal.selectionPendingName == name {
+                    Image(systemName: "hourglass").foregroundStyle(.secondary)
+                        .accessibilityLabel(Text("Waiting for pedal"))
+                }
                 if pedal.running?.rig == name {
                     Image(systemName: "speaker.wave.2.fill").foregroundStyle(.tint)
                         .accessibilityLabel(Text("Playing"))
@@ -193,11 +199,14 @@ struct PedalRigsSection: View {
         .buttonStyle(.plain)
         .selectionDisabled()
         .contextMenu {
-            Button("Play") { Task { await pedal.play(name) } }
-            Button("Duplicate") { Task { await pedal.duplicate(name, as: pedal.freeName("\(name) copy")) } }
-            Button("Rename…") { action = RigAction(kind: .rename, rig: name) }
+            Button("Play") { pedal.play(name) }.disabled(!pedal.canSelect)
+            Button("Duplicate") { pedal.duplicate(name, as: pedal.freeName("\(name) copy"), revision: revision) }
+                .disabled(entry == nil)
+            Button("Rename…") { action = RigAction(kind: .rename, rig: name, revision: revision) }
+                .disabled(entry == nil)
             Divider()
-            Button("Delete", role: .destructive) { Task { await pedal.delete(name) } }
+            Button("Delete", role: .destructive) { pedal.delete(name, revision: revision) }
+                .disabled(entry == nil)
         }
         .accessibilityIdentifier("rig.\(name)")
     }
@@ -270,16 +279,17 @@ struct PedalRigView: View {
             RigEditorView(editor: editor, editsPedal: true, openSettings: openSettings)
         }
         .onChange(of: decoded.rig) { _, rig in editor.adopt(rig) }
+        .onChange(of: pedal.snapshotVersion) { editor.adopt(decoded.rig) }
         .navigationTitle(decoded.rig.name)
         #if os(macOS)
         .navigationSubtitle(BuildInfo.label)
         #endif
         .toolbar {
             ToolbarItemGroup(placement: .navigation) {
-                Button { Task { await pedal.undo() } } label: { Label("Undo", systemImage: "arrow.uturn.backward") }
+                Button { pedal.undo() } label: { Label("Undo", systemImage: "arrow.uturn.backward") }
                     .disabled(!pedal.canUndo)
                     .help("Undo the last edit to this rig, whoever made it")
-                Button { Task { await pedal.redo() } } label: { Label("Redo", systemImage: "arrow.uturn.forward") }
+                Button { pedal.redo() } label: { Label("Redo", systemImage: "arrow.uturn.forward") }
                     .disabled(!pedal.canRedo)
                     .help("Redo")
             }
@@ -292,14 +302,42 @@ struct PedalRigView: View {
                 Text(pedal.running?.rig ?? decoded.rig.name)
                     .font(.system(size: 22, weight: .bold))
                     .lineLimit(1)
-                if pedal.running?.bypass == true {
+                if pedal.link.isOnline, pedal.engine.connection.isOnline,
+                   let effect = pedal.running?.effectHold, effect.held, effect.loadID == pedal.engine.loadID {
+                    let title = decoded.titles[effect.element] ?? "Effect"
+                    Text("\(title) bypassed while held").foregroundStyle(.secondary)
+                }
+                if pedal.link.isOnline, let route = pedal.running?.outputBypass, route.engineRunID != nil {
+                    let latched = route.latched ?? (route.active == true)
+                    Button {
+                        pedal.setOutputBypass(!latched, from: route)
+                    } label: {
+                        Label(latched ? "Clear dry latch" : "Dry bypass",
+                              systemImage: latched ? "waveform" : "arrow.turn.up.right")
+                    }
+                    .controlSize(.small)
+                    .disabled(!pedal.canSetOutputBypass(from: route))
+                    if pedal.bypassFeedbackStalled {
+                        Text("Bypass control paused").font(.caption).foregroundStyle(.secondary)
+                    }
+                    if route.pending || route.expired == true || route.renderRoute != "rig" {
+                        Text(route.renderRoute == "unknown" ? "Output route unavailable"
+                             : route.pending ? "Switching output…"
+                             : route.expired == true ? "Output change expired"
+                             : route.renderRoute == "muted" ? "Output muted"
+                             : route.held == true ? "Dry while held" : "Dry")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                } else if pedal.link.isOnline, pedal.running?.outputBypass == nil, pedal.running?.bypass == true {
                     Text("Bypassed").font(.caption.weight(.semibold))
                         .padding(.horizontal, 6).padding(.vertical, 2)
                         .background(.orange.opacity(0.2), in: Capsule())
                 }
                 if let running = pedal.running, let rig = running.rig, !pedal.rigs.contains(where: { $0.name == rig }) {
                     Text("Not in the library").font(.caption).foregroundStyle(.secondary)
-                } else if let saved = pedal.saved, saved.rig == pedal.running?.rig {
+                } else if let saved = pedal.saved, saved.rig == pedal.running?.rig,
+                          saved.loadID == pedal.engine.loadID, let revision = saved.seq, revision == pedal.seq {
                     Text("Saved on the pedal").font(.caption).foregroundStyle(.tertiary)
                 }
                 Spacer()
@@ -311,6 +349,39 @@ struct PedalRigView: View {
                 Label(change, systemImage: "arrow.turn.down.right")
                     .font(.callout.weight(.medium))
                     .accessibilityIdentifier("pedal.lastChange")
+            }
+            if pedal.engine.parameterEditsPaused {
+                Label("Edits paused · waiting for pedal state", systemImage: "pause.circle")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+            }
+            if !pedal.selectionFeedbackReady && pedal.link.isOnline {
+                Label("Preset selection paused · waiting for pedal state", systemImage: "pause.circle")
+                    .font(.callout).foregroundStyle(.orange)
+            }
+            if pedal.engine.documentEditPending {
+                Label("Waiting for graph edit", systemImage: "hourglass")
+                    .font(.callout)
+            } else if let message = pedal.engine.liveNotice {
+                Label(message, systemImage: "info.circle")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+            }
+            if pedal.historyStepPending {
+                Label("Waiting for pedal history", systemImage: "hourglass").font(.callout)
+            }
+            if pedal.link.isOnline, let running = pedal.running, let load = running.loadID,
+               load == pedal.engine.loadID {
+                if running.recovery == "unverified" {
+                    Label("Playback history unverified", systemImage: "exclamationmark.triangle")
+                        .font(.callout)
+                        .foregroundStyle(.orange)
+                        .help("The pedal kept the saved preset and undo history separate from the current sound.")
+                } else if running.recovery == "stored_preset" {
+                    Label("Resumed from saved preset", systemImage: "arrow.counterclockwise")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
             }
             if let notice = pedal.notice {
                 HStack(spacing: 8) {
@@ -340,11 +411,13 @@ struct RigAction: Identifiable {
     var id = UUID()
     var kind: Kind
     var rig: String = ""
+    var revision: String? = nil
 }
 
 struct RenameRigSheet: View {
     let pedal: PedalSession
     let rig: String
+    let revision: String?
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
 
@@ -360,7 +433,7 @@ struct RenameRigSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Rename") {
                         let to = name.trimmingCharacters(in: .whitespaces)
-                        Task { await pedal.rename(rig, to: to) }
+                        Task { await pedal.rename(rig, to: to, revision: revision) }
                         dismiss()
                     }
                     .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty || name == rig)
@@ -386,6 +459,7 @@ struct BanksSheet: View {
     }
 
     @State private var rows: [Row] = []
+    @State private var bankRevision: String?
 
     var body: some View {
         NavigationStack {
@@ -409,7 +483,8 @@ struct BanksSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
                         let banks = Self.banks(from: rows)
-                        Task { await pedal.setBanks(banks) }
+                        let revision = bankRevision
+                        Task { await pedal.setBanks(banks, from: revision) }
                         dismiss()
                     }
                     .disabled(Self.banks(from: rows) == pedal.banks.banks)
@@ -418,6 +493,7 @@ struct BanksSheet: View {
         }
         .frame(minWidth: 360, minHeight: 420)
         .onAppear {
+            bankRevision = pedal.banks.revision
             rows = pedal.banks.banks.enumerated().flatMap { index, bank in [Row.bank(index)] + bank.map(Row.rig) }
         }
     }

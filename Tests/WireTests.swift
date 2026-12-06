@@ -405,6 +405,12 @@ func testRequestEncoding() {
           "an apply carries the whole document")
     check(!applyJSON.contains("/Users/") && !applyJSON.contains("\"path\""),
           "…and never an absolute path, which a network client may not send")
+    let guarded = ApplyRequest(document: document, ifSeq: 12, ifLoad: "run:4",
+                               live: .init(request: 9, permit: 7))
+    let guardedObject = (try? EngineCoding.encoder.encode(guarded)).flatMap(JSONValue.parse)
+    check(guardedObject?["if_seq"]?.int == 12 && guardedObject?["if_load"]?.string == "run:4"
+          && guardedObject?["live"]?["request"]?.int == 9 && guardedObject?["live"]?["permit"]?.int == 7,
+          "a guarded graph edit carries its original revision, load, request and permit")
 
     // The generalisation of a bug this caught: `method` has to be a *stored*
     // property, because synthesised Encodable does not write computed ones, and a

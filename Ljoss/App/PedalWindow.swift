@@ -14,6 +14,7 @@ struct PedalWindow: View {
     @State private var settingsArea: SettingsArea? = SettingsArea.allCases.first
     @State private var visibilityBeforeSettings: NavigationSplitViewVisibility?
     @State private var adding: AddPedalRequest?
+    @State private var tuning: PedalSession?
 
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var sizeClass
@@ -30,6 +31,22 @@ struct PedalWindow: View {
         .environment(fleet.engine)
         .sheet(item: $adding) { request in
             AddPedalSheet(request: request)
+        }
+        .sheet(item: $tuning) { pedal in
+            VStack {
+                TunerPanel().environment(pedal.engine)
+                Button("Done") { tuning = nil }
+                    .keyboardShortcut(.cancelAction)
+                    .padding(.bottom)
+            }
+            .frame(minWidth: 320, minHeight: 335)
+            .onChange(of: pedal.engine.status?.tuner?.on) { wasOn, on in
+                if wasOn == true, on == false, tuning?.id == pedal.id {
+                    pedal.engine.dismissClosedPedalTuner()
+                    tuning = nil
+                }
+            }
+            .onDisappear { pedal.engine.setTunerVisible(false) }
         }
         // The palette's NAM blocks are built from the local library's gear (`NamGear`), so the
         // fleet hears about a scan, and hears again whenever the library changes.
@@ -57,6 +74,7 @@ struct PedalWindow: View {
                     NavigationStack {
                         PedalDetail(adding: $adding) { openSettings(.hardware) }
                             .settingsToolbarItem(isOpen: false) { openSettings() }
+                            .toolbar { tunerButton }
                     }
                 }
                 .navigationSplitViewStyle(.balanced)
@@ -66,8 +84,25 @@ struct PedalWindow: View {
                         .settingsToolbarItem(isOpen: false) { openSettings() }
                         .navigationDestination(item: selectedBinding) { _ in
                             PedalDetail(adding: $adding) { openSettings(.hardware) }
+                                .toolbar { tunerButton }
                         }
                 }
+            }
+        }
+    }
+
+    @ToolbarContentBuilder
+    private var tunerButton: some ToolbarContent {
+        if let pedal = fleet.selected, pedal.engine.pedalOwnsTuner {
+            ToolbarItem {
+                Button {
+                    pedal.engine.setTunerVisible(true)
+                    tuning = pedal
+                } label: {
+                    Label(pedal.engine.status?.tuner?.on == true ? "Tuner on" : "Tuner", systemImage: "waveform")
+                }
+                .disabled(!pedal.engine.connection.isOnline
+                          || (!pedal.engine.documentEditReady && pedal.engine.status?.tuner?.on != true))
             }
         }
     }

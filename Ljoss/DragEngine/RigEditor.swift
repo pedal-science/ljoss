@@ -8,11 +8,15 @@ final class RigEditor {
     var rig: Rig {
         didSet {
             guard rig != oldValue, !adopting else { return }
+            if isReadOnly {
+                adopt(oldValue)
+                return
+            }
             library?.update(rig)
             // The device is told separately and decides for itself when: a drag is
             // local, a drop is one commit, and the session's own debounce coalesces
             // the burst an edit produces into one `rig.apply`.
-            engine?.rigDidChange(rig)
+            engine?.rigDidChange(rig, from: oldValue)
         }
     }
 
@@ -36,7 +40,8 @@ final class RigEditor {
 
     /// A rig shown, not edited: what a pedal is playing (D17, O6). Nothing can be picked up, and
     /// with no library and no engine an assignment to `rig` goes nowhere but the screen.
-    let isReadOnly: Bool
+    private let readOnly: Bool
+    var isReadOnly: Bool { readOnly || engine?.parameterEditsPaused == true || engine?.documentEditPending == true }
 
     @ObservationIgnored private var adopting = false
 
@@ -61,7 +66,7 @@ final class RigEditor {
         self.rig = rig
         self.library = library
         self.engine = engine
-        self.isReadOnly = isReadOnly
+        self.readOnly = isReadOnly
     }
 
     /// Called when the editor appears, not from `init`: SwiftUI runs `RigEditorView.init`,
@@ -69,7 +74,7 @@ final class RigEditor {
     /// So the canvas can badge what this device cannot play before anything is dragged, and
     /// so a freshly opened rig reaches a connected device.
     func didAppear() {
-        engine?.rigDidChange(rig)
+        if engine?.supportsLiveDocuments != true { engine?.rigDidChange(rig) }
         remeasure()
     }
 

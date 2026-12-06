@@ -46,12 +46,69 @@ struct PedalRunning: Decodable, Sendable, Hashable {
     var bankSize: Int?
     var next: String?
     var bypass: Bool?
+    var outputBypass: PedalOutputBypass?
+    var effectHold: PedalEffectHold?
     var modified: Bool?
     var performance: [JSONValue]?
+    var recovery: String?
+    var loadID: String?
+    var selectionPending: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case rig, bank, position, next, bypass, modified, performance
+        case rig, bank, position, next, bypass, modified, performance, recovery
         case bankSize = "bank_size"
+        case loadID = "load_id"
+        case outputBypass = "output_bypass"
+        case effectHold = "effect_hold"
+        case selectionPending = "selection_pending"
+    }
+}
+
+struct PedalEffectHold: Decodable, Sendable, Hashable {
+    var element: String
+    var held: Bool
+    var loadID: String
+
+    enum CodingKeys: String, CodingKey {
+        case element, held
+        case loadID = "load_id"
+    }
+}
+
+struct PedalSelectionOffer: Decodable, Sendable, Hashable {
+    let permit: String
+    let loadID: String
+    let bankRevision: String
+    let ttlMs: Int
+
+    enum CodingKeys: String, CodingKey {
+        case permit
+        case loadID = "load_id"
+        case bankRevision = "bank_revision"
+        case ttlMs = "ttl_ms"
+    }
+}
+
+struct PedalOutputBypass: Decodable, Sendable, Hashable {
+    let requested: Bool?
+    let active: Bool?
+    let renderRoute: String
+    let engineRunID: String?
+    let revision: Int?
+    let resolvedRevision: Int?
+    let permit: String?
+    let expired: Bool?
+    var held: Bool? = nil
+    var latched: Bool? = nil
+
+    var pending: Bool { revision != resolvedRevision }
+    var available: Bool { active != nil && renderRoute != "unknown" && !pending }
+
+    enum CodingKeys: String, CodingKey {
+        case requested, active, revision, permit, expired, held, latched
+        case renderRoute = "render_route"
+        case engineRunID = "engine_run_id"
+        case resolvedRevision = "resolved_revision"
     }
 }
 
@@ -63,10 +120,16 @@ struct PedalRunningReply: Decodable, Sendable, Hashable {
     var seq: Int?
     var undo: Int?
     var redo: Int?
+    var loadID: String?
+    var historyHead: String?
+    var historyPending: Bool?
 
     enum CodingKeys: String, CodingKey {
         case rig, modified, seq, undo, redo
         case inLibrary = "in_library"
+        case loadID = "load_id"
+        case historyHead = "history_head"
+        case historyPending = "history_pending"
     }
 }
 
@@ -84,6 +147,7 @@ struct PedalEngineState: Decodable, Sendable, Hashable {
 struct PedalBanks: Decodable, Sendable, Hashable {
     var banks: [[String]] = []
     var bank: Int?
+    var revision: String?
 }
 
 struct PedalHello: Decodable, Sendable, Hashable {
@@ -117,6 +181,7 @@ struct PedalActionResult: Decodable, Sendable, Hashable {
     /// A block toggle's element and where it ended up.
     var element: String?
     var bypass: Bool?
+    var requested: Bool?
 }
 
 /// The `action` event: a trigger with something mapped to it did something, or could not.
@@ -144,7 +209,8 @@ struct PedalAction: Decodable, Sendable, Hashable {
             guard let rig = result?.rig ?? action?["rig"]?.string else { return nil }
             did = rig
         } else if what == "bypass" {
-            did = action?["on"]?.bool == true ? "bypass on" : "bypass off"
+            guard let target = action?["on"]?.bool ?? result?.requested else { return nil }
+            did = target ? "requested dry bypass" : "requested rig output"
         } else if what == "block" {
             let element = result?.element ?? action?["element"]?.string ?? ""
             let name = title(element) ?? element
@@ -168,6 +234,7 @@ struct PedalRigListing: Decodable, Sendable, Hashable {
         var name: String
         var modified: Double?
         var size: Int?
+        var revision: String?
         var id: String { name }
     }
 }
@@ -200,6 +267,12 @@ struct PedalFileListing: Decodable, Sendable, Hashable {
 struct PedalSaved: Decodable, Sendable, Hashable {
     var rig: String?
     var seq: Int?
+    var loadID: String?
+
+    enum CodingKeys: String, CodingKey {
+        case rig, seq
+        case loadID = "load_id"
+    }
 }
 
 /// The `history` event: how far undo and redo can go for the running rig.
@@ -207,6 +280,16 @@ struct PedalHistoryState: Decodable, Sendable, Hashable {
     var rig: String?
     var undo: Int?
     var redo: Int?
+    var loadID: String?
+    var head: String?
+    var pending: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case rig, undo, redo
+        case loadID = "load_id"
+        case head = "history_head"
+        case pending = "history_pending"
+    }
 }
 
 /// `GET /catalogue`: the blocks this pedal offers, and the ones its engine can't play.
@@ -238,6 +321,7 @@ enum PedalEvent: Sendable, Hashable {
     case pedal(PedalIdentity)
     case saved(PedalSaved)
     case history(PedalHistoryState)
+    case selection(PedalSelectionOffer)
     /// An event this build doesn't know, kept by name so it can be logged.
     case other(String)
 
@@ -256,6 +340,7 @@ enum PedalEvent: Sendable, Hashable {
         case "pedal": return read(PedalIdentity.self).map(PedalEvent.pedal)
         case "saved": return read(PedalSaved.self).map(PedalEvent.saved)
         case "history": return read(PedalHistoryState.self).map(PedalEvent.history)
+        case "selection": return read(PedalSelectionOffer.self).map(PedalEvent.selection)
         default: return .other(event.name)
         }
     }

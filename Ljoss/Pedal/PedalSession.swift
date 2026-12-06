@@ -44,6 +44,17 @@ final class PedalSession: Identifiable {
     private(set) var irs: [PedalFileListing.File] = []
     private(set) var saved: PedalSaved?
     private(set) var history: PedalHistoryState?
+    private var historyAttempt: UUID?
+    var historyStepPending: Bool { historyAttempt != nil }
+    private(set) var selectionPendingName: String?
+    private(set) var selectionFeedbackLoad: String?
+    private(set) var selectionFeedbackBank: String?
+    @ObservationIgnored private var selectionOffer: (offer: PedalSelectionOffer, expires: ContinuousClock.Instant)?
+    @ObservationIgnored private var selectionExpiry: Task<Void, Never>?
+    @ObservationIgnored private var selectionAttempt: UUID?
+    private var bypassOffer: (route: PedalOutputBypass, expires: ContinuousClock.Instant)?
+    private(set) var bypassFeedbackStalled = false
+    @ObservationIgnored private var bypassFeedback: Task<Void, Never>?
 
     /// What last changed and who changed it, as the play line says it.
     private(set) var lastChange: String?
@@ -52,6 +63,7 @@ final class PedalSession: Identifiable {
     // What the engine says.
     private(set) var document: JSONValue?
     private(set) var seq: Int?
+    private(set) var snapshotVersion = 0
     /// The running document as ljoss draws it. Nil until the engine has been read.
     private(set) var decoded: DecodedRig?
 
@@ -61,6 +73,7 @@ final class PedalSession: Identifiable {
             guard isShown != oldValue else { return }
             let events = isShown ? ["rig", "params", "state", "assets"] : ["rig", "state"]
             Task { await engine.setSubscription(events) }
+            if isShown { startBypassFeedback() } else { stopBypassFeedback() }
         }
     }
 
@@ -81,12 +94,28 @@ final class PedalSession: Identifiable {
     private(set) var notice: String?
 
     /// How far undo and redo can go for the running rig, as pedald says.
-    var canUndo: Bool { (history?.undo ?? 0) > 0 }
-    var canRedo: Bool { (history?.redo ?? 0) > 0 }
+    var canUndo: Bool { historyReady && (history?.undo ?? 0) > 0 }
+    var canRedo: Bool { historyReady && (history?.redo ?? 0) > 0 }
+
+    private var historyReady: Bool {
+        guard link.isOnline, engine.connection.isOnline, !historyStepPending, history?.pending != true else {
+            return false
+        }
+        return !engine.supportsLiveHistory || (selectionFeedbackReady && history?.head != nil
+            && history?.loadID == engine.loadID && seq != nil)
+    }
 
     /// Whether the rig on screen can be edited: a connected pedal, its document read, and nothing in
     /// it ljoss can't draw.
     var canEdit: Bool { link.isOnline && engine.connection.isOnline && decoded != nil && decoded?.problem == nil }
+    var selectionFeedbackReady: Bool {
+        !engine.supportsLiveSelection || (selectionFeedbackLoad != nil && selectionFeedbackLoad == engine.loadID
+            && selectionFeedbackBank == banks.revision)
+    }
+    var canSelect: Bool {
+        link.isOnline && engine.connection.isOnline && selectionFeedbackReady &&
+            selectionPendingName == nil && running?.selectionPending != true
+    }
 
     /// The gesture an edit belongs to. A new one after a pause, so a knob turned in one movement is one
     /// undo step on the pedal and the next movement another (D17: pedald groups by `gesture:` tag).
@@ -97,6 +126,7 @@ final class PedalSession: Identifiable {
     @ObservationIgnored private var runner: Task<Void, Never>?
     @ObservationIgnored private var lastEventID: String?
     @ObservationIgnored private var attempts = 0
+    @ObservationIgnored private var rigsRead: UUID?
 
     private static let retryDelays: [Duration] = [.seconds(1), .seconds(2), .seconds(5), .seconds(10), .seconds(30)]
 
@@ -135,6 +165,13 @@ final class PedalSession: Identifiable {
         runner = nil
         engine.disconnect()
         link = .offline
+        clearSelectionFeedback()
+        stopBypassFeedback()
+        selectionAttempt = nil
+        selectionPendingName = nil
+        historyAttempt = nil
+        history = nil
+        rigsRead = nil
     }
 
     /// A new address or token: start again with it.
@@ -149,6 +186,7 @@ final class PedalSession: Identifiable {
     private func run() async {
         while !Task.isCancelled {
             link = .connecting
+            clearSelectionFeedback()
             do {
                 let info = try await client.info()
                 guard info.id == record.id else {
@@ -158,6 +196,7 @@ final class PedalSession: Identifiable {
                 adopt(info)
                 attempts = 0
                 link = .online
+                startBypassFeedback()
                 Task {
                     await refreshAll()
                     onOnline?()
@@ -175,11 +214,13 @@ final class PedalSession: Identifiable {
             } catch PedalError.unauthorized {
                 link = .refused(PedalError.unauthorized.message)
                 engine.disconnect()
+                stopBypassFeedback()
                 return
             } catch {
                 guard !Task.isCancelled else { return }
                 link = .failed((error as? PedalError)?.message ?? error.localizedDescription)
             }
+            stopBypassFeedback()
             let delay = Self.retryDelays[min(attempts, Self.retryDelays.count - 1)]
             attempts += 1
             try? await Task.sleep(for: delay)
@@ -208,11 +249,15 @@ final class PedalSession: Identifiable {
 
     private func refreshRunning() async {
         guard let reply = try? await client.get("/running", as: PedalRunningReply.self) else { return }
-        history = PedalHistoryState(rig: reply.rig, undo: reply.undo, redo: reply.redo)
+        history = PedalHistoryState(rig: reply.rig, undo: reply.undo, redo: reply.redo,
+                                    loadID: reply.loadID, head: reply.historyHead, pending: reply.historyPending)
     }
 
     private func refreshRigs() async {
-        guard let listing = try? await client.get("/library/rigs", as: PedalRigListing.self) else { return }
+        let read = UUID()
+        rigsRead = read
+        guard let listing = try? await client.get("/library/rigs", as: PedalRigListing.self),
+              rigsRead == read else { return }
         rigs = listing.rigs
     }
 
@@ -243,6 +288,8 @@ final class PedalSession: Identifiable {
             if let bank = hello.bank { banks = bank }
         case .resync:
             running = nil
+            clearSelectionFeedback()
+            bypassOffer = nil
             Task { await refreshAll() }
         case .action(let action):
             if let text = action.describe(title: { [decoded] in decoded?.titles[$0] }) { say(text) }
@@ -254,7 +301,9 @@ final class PedalSession: Identifiable {
             banks = bank
         case .library(let change):
             switch change.library {
-            case "rigs": Task { await refreshRigs() }
+            case "rigs":
+                clearSelectionFeedback()
+                Task { await refreshRigs() }
             case "models", "irs": Task { await refreshFiles() }
             default: break
             }
@@ -262,8 +311,11 @@ final class PedalSession: Identifiable {
             record.name = identity.name
         case .saved(let saved):
             self.saved = saved
+            Task { await refreshRigs() }
         case .history(let history):
             self.history = history
+        case .selection(let offer):
+            receiveSelectionOffer(offer)
         case .other:
             break
         }
@@ -275,6 +327,7 @@ final class PedalSession: Identifiable {
         switch news {
         case .rig(let document, let seq):
             show(document, seq: seq)
+            snapshotVersion += 1
         case .sent(let document, let seq):
             // This app's own edit, which the engine doesn't echo: the pedal holds it now.
             show(document.json, seq: seq)
@@ -285,19 +338,19 @@ final class PedalSession: Identifiable {
             onBlocks?()
         case .event(let event):
             switch event {
-            case .replaced(let seq, _, let name, let document, let origin):
+            case .replaced(let seq, _, let name, let document, let origin, _):
                 if let document { show(document, seq: seq) }
                 if let client = origin.client, !ChangeText.quiet.contains(client), let name {
                     say("\(client.capitalisedFirst) → \(name)")
                 }
-            case .patched(let seq, let chain, let ops, let document, let origin):
+            case .patched(let seq, let chain, let ops, let document, let origin, _):
                 if let document { show(document, seq: seq) }
                 if let document, let text = ChangeText.describe(ops: ops, chain: chain, origin: origin, in: document,
                                                                 templates: templates,
                                                                 titles: decoded?.titles ?? [:]) {
                     say(text)
                 }
-            case .params(let values):
+            case .params(let values, _):
                 guard let current = document else { return }
                 let moved = current.applying(values)
                 show(moved, seq: values.compactMap(\.seq).max() ?? seq)
@@ -344,33 +397,199 @@ final class PedalSession: Identifiable {
     // MARK: - Commands (pedald)
 
     /// Play a rig: what a footswitch does, with the cause `app` (D17: picking a rig plays it).
-    func play(_ rig: String) async { await command("PUT", "/running", ["rig": .string(rig)], doing: "play \(rig)") }
+    func play(_ rig: String) {
+        guard canSelect else { return }
+        let attempt = UUID()
+        var body: [String: JSONValue] = ["rig": .string(rig)]
+        let timed = engine.supportsLiveSelection
+        if timed {
+            let scope = selectionScope(intent: attempt)
+            guard !scope.isEmpty else { return }
+            body.merge(scope) { _, value in value }
+        }
+        let target = client
+        selectionAttempt = attempt
+        selectionPendingName = rig
+        notice = nil
+        Task { [weak self] in
+            do {
+                _ = try await target.send("PUT", "/running", body: .object(body), timeout: timed ? 1 : nil)
+            } catch {
+                guard self?.selectionAttempt == attempt else { return }
+                self?.notice = "Couldn’t confirm \(rig): \((error as? PedalError)?.message ?? error.localizedDescription)"
+            }
+            guard self?.selectionAttempt == attempt else { return }
+            self?.selectionPendingName = nil
+            self?.selectionAttempt = nil
+        }
+    }
 
-    func undo() async { await command("POST", "/undo", nil, doing: "undo") }
-    func redo() async { await command("POST", "/redo", nil, doing: "redo") }
+    private func selectionScope(intent: UUID = UUID()) -> [String: JSONValue] {
+        guard link.isOnline, engine.connection.isOnline, let selectionOffer, selectionOffer.expires > .now,
+              selectionOffer.offer.loadID == engine.loadID,
+              selectionOffer.offer.bankRevision == banks.revision else { return [:] }
+        return ["permit": .string(selectionOffer.offer.permit), "if_load": .string(selectionOffer.offer.loadID),
+                "intent": .string(intent.uuidString)]
+    }
+
+    private func receiveSelectionOffer(_ offer: PedalSelectionOffer) {
+        guard (1...1000).contains(offer.ttlMs) else { return }
+        selectionOffer = (offer, .now.advanced(by: .milliseconds(offer.ttlMs)))
+        if selectionFeedbackLoad != offer.loadID { selectionFeedbackLoad = offer.loadID }
+        if selectionFeedbackBank != offer.bankRevision { selectionFeedbackBank = offer.bankRevision }
+        guard selectionExpiry == nil else { return }
+        selectionExpiry = Task { [weak self] in
+            while let expires = self?.selectionOffer?.expires {
+                do { try await Task.sleep(until: expires, clock: .continuous) }
+                catch { return }
+                if self?.selectionOffer?.expires == expires {
+                    self?.clearSelectionFeedback()
+                    return
+                }
+            }
+        }
+    }
+
+    private func clearSelectionFeedback() {
+        selectionExpiry?.cancel()
+        selectionExpiry = nil
+        selectionOffer = nil
+        selectionFeedbackLoad = nil
+        selectionFeedbackBank = nil
+    }
+
+    private func startBypassFeedback() {
+        guard isShown, link.isOnline, bypassFeedback == nil else { return }
+        let source = client
+        bypassFeedback = Task { [weak self] in
+            while !Task.isCancelled {
+                if self?.engine.connection.isOnline == true, self?.engine.parameterEditsPaused == false,
+                   self?.running?.outputBypass?.engineRunID != nil {
+                    // Count the permit's lifetime from before the round trip. A delayed
+                    // GET can never extend it, and it cannot supply a waiting button press.
+                    let expires = ContinuousClock.now + .milliseconds(500)
+                    let route = try? await source.get("/bypass", as: PedalOutputBypass.self, timeout: 0.2)
+                    guard !Task.isCancelled else { return }
+                    self?.bypassFeedbackStalled = route == nil || expires <= .now
+                    if let route, route.available, route.permit != nil, expires > .now {
+                        self?.bypassOffer = (route, expires)
+                    } else {
+                        self?.bypassOffer = nil
+                    }
+                } else {
+                    self?.bypassOffer = nil
+                }
+                do { try await Task.sleep(for: .milliseconds(150)) }
+                catch { return }
+            }
+        }
+    }
+
+    private func stopBypassFeedback() {
+        bypassFeedback?.cancel()
+        bypassFeedback = nil
+        bypassOffer = nil
+        bypassFeedbackStalled = false
+    }
+
+    func canSetOutputBypass(from observed: PedalOutputBypass) -> Bool {
+        link.isOnline && engine.connection.isOnline && !engine.parameterEditsPaused && observed.available
+            && observed.engineRunID != nil && observed.revision != nil
+            && bypassOffer.map { $0.expires > .now && $0.route.revision == observed.revision
+                && $0.route.engineRunID == observed.engineRunID } == true
+    }
+
+    func setOutputBypass(_ on: Bool, from observed: PedalOutputBypass) {
+        guard canSetOutputBypass(from: observed), let permit = bypassOffer?.route.permit else { return }
+        bypassOffer = nil
+        let target = client
+        Task { [weak self] in
+            do {
+                _ = try await target.send("PUT", "/bypass", body: .object(["on": .bool(on), "permit": .string(permit)]),
+                                          timeout: 1)
+            } catch {
+                self?.notice = "Could not confirm the output change. Check the pedal’s displayed route."
+            }
+        }
+    }
+
+    func undo() { if canUndo { stepHistory("undo") } }
+    func redo() { if canRedo { stepHistory("redo") } }
+
+    private func stepHistory(_ direction: String) {
+        let attempt = UUID()
+        let target = client
+        let load = engine.loadID
+        var body: [String: JSONValue] = [:]
+        if let load { body["if_load"] = .string(load) }
+        if let seq { body["if_seq"] = .number(Double(seq)) }
+        if engine.supportsLiveHistory {
+            let scope = selectionScope(intent: attempt)
+            guard !scope.isEmpty, let head = history?.head else { return }
+            body.merge(scope) { _, value in value }
+            body["if_history"] = .string(head)
+        }
+        historyAttempt = attempt
+        Task { [weak self] in
+            do {
+                _ = try await target.send("POST", "/\(direction)", body: .object(body), timeout: 1.5)
+                if self?.historyAttempt == attempt, self?.engine.loadID == load { self?.notice = nil }
+            } catch {
+                if self?.historyAttempt == attempt, self?.engine.loadID == load {
+                    switch error {
+                    case PedalError.status(let code, let message) where code < 500:
+                        self?.notice = "Couldn’t \(direction). \(message)"
+                    default:
+                        self?.notice = "Couldn’t confirm \(direction). Check the pedal’s current state."
+                        self?.history = nil
+                        await self?.refreshRunning()
+                    }
+                }
+            }
+            if self?.historyAttempt == attempt { self?.historyAttempt = nil }
+        }
+    }
 
     /// A new empty rig, placed after the running one and played.
-    func newRig(named name: String) async {
-        await command("POST", "/library/rigs", ["name": .string(name), "from": .null, "load": .bool(true)],
+    func newRig(named name: String) {
+        libraryAction("POST", "/library/rigs", ["name": .string(name), "from": .null, "load": .bool(true)],
                       doing: "make \(name)")
     }
 
-    func duplicate(_ rig: String, as name: String) async {
-        await command("POST", "/library/rigs", ["name": .string(name), "from": .string(rig), "load": .bool(true)],
+    func duplicate(_ rig: String, as name: String, revision: String?) {
+        var body: [String: JSONValue] = ["name": .string(name), "from": .string(rig), "load": .bool(true)]
+        if let revision { body["from_revision"] = .string(revision) }
+        libraryAction("POST", "/library/rigs", body,
                       doing: "copy \(rig)")
     }
 
-    func rename(_ rig: String, to name: String) async {
-        await command("POST", PedalClient.rigPath(rig, "/rename"), ["to": .string(name)], doing: "rename \(rig)")
+    func rename(_ rig: String, to name: String, revision: String?) async {
+        var body: [String: JSONValue] = ["to": .string(name)]
+        if let revision { body["if_revision"] = .string(revision) }
+        await command("POST", PedalClient.rigPath(rig, "/rename"), body, doing: "rename \(rig)")
     }
 
     /// Delete a rig. Deleting the playing one moves the pedal to its bank neighbour (pedald's rule).
-    func delete(_ rig: String) async { await command("DELETE", PedalClient.rigPath(rig), nil, doing: "delete \(rig)") }
+    func delete(_ rig: String, revision: String?) {
+        let body = revision.map { ["if_revision": JSONValue.string($0)] } ?? [:]
+        libraryAction("DELETE", PedalClient.rigPath(rig), body, doing: "delete \(rig)")
+    }
+
+    private func libraryAction(_ method: String, _ path: String, _ fields: [String: JSONValue], doing what: String) {
+        var body = fields
+        if engine.supportsLiveSelection || !engine.connection.isOnline {
+            body["selection"] = .object(selectionScope())
+        }
+        Task { [weak self] in
+            await self?.command(method, path, body.isEmpty ? nil : body, doing: what)
+        }
+    }
 
     /// The banks in footswitch order: at most 8 rigs each, none empty, every rig one the pedal has.
-    func setBanks(_ banks: [[String]]) async {
-        await command("PUT", "/bank", ["banks": .array(banks.map { .array($0.map(JSONValue.string)) })],
-                      doing: "reorder the banks")
+    func setBanks(_ banks: [[String]], from revision: String?) async {
+        var body: [String: JSONValue] = ["banks": .array(banks.map { .array($0.map(JSONValue.string)) })]
+        if let revision { body["if_bank_revision"] = .string(revision) }
+        await command("PUT", "/bank", body, doing: "reorder the banks")
     }
 
     /// A name no rig has yet: `base`, else `base 2`, `base 3`…
@@ -467,10 +686,20 @@ final class PedalSession: Identifiable {
 
     private func command(_ method: String, _ path: String, _ body: [String: JSONValue]?, doing what: String) async {
         do {
-            try await client.send(method, path, body: body.map(JSONValue.object))
-            notice = nil
+            let response = try await client.send(method, path, body: body.map(JSONValue.object))
+            let bank = response?["bank"]?["status"]?.string
+            let selection = response?["selection"]?["status"]?.string
+            if bank == "failed" || bank == "unknown" {
+                notice = "The library changed. Check the bank order on the pedal."
+            } else if selection == "refused" || selection == "unknown" || selection == "skipped" {
+                let detail = response?["selection"]?["message"]?.string ?? "the pedal could not confirm a switch"
+                notice = "The library changed. Preset selection: \(detail)"
+            } else {
+                notice = nil
+            }
         } catch let error as PedalError {
             notice = "Couldn't \(what): \(error.message)"
+            if case .status(412, _) = error { await refreshRigs() }
         } catch {
             notice = "Couldn't \(what): \(error.localizedDescription)"
         }

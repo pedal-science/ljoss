@@ -33,12 +33,12 @@ enum CheckDevice {
                 for await event in client.events {
                     seen.append(event)
                     switch event {
-                    case .replaced(let seq, let why, let name, _, let origin):
+                    case .replaced(let seq, let why, let name, _, let origin, _):
                         say("event      rig.replaced seq \(seq ?? -1), \(why ?? "?"), \(name ?? "?"), by \(origin.client ?? "?")")
-                    case .patched(let seq, _, let ops, _, let origin):
+                    case .patched(let seq, _, let ops, _, let origin, _):
                         let said = ops.map { String(decoding: $0.data(), as: UTF8.self) }.joined(separator: " ")
                         say("event      rig.patched seq \(seq ?? -1), by \(origin.client ?? "?"): \(said)")
-                    case .params(let values):
+                    case .params(let values, _):
                         say("event      rig.params \(values.map { "\($0.param)=\($0.value.double ?? 0) by \($0.origin.client ?? "?")" })")
                     case .state(let frame):
                         say("event      engine.state \(frame["state"]?.string ?? "?"), health \(frame["health"]?.string ?? "?")")

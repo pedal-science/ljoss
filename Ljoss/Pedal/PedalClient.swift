@@ -65,8 +65,10 @@ struct PedalClient: Sendable {
 
     // MARK: - Calls
 
-    func get<T: Decodable>(_ path: String, as type: T.Type) async throws -> T {
-        let data = try await send(try request(path))
+    func get<T: Decodable>(_ path: String, as type: T.Type, timeout: TimeInterval? = nil) async throws -> T {
+        var request = try request(path)
+        if let timeout { request.timeoutInterval = timeout }
+        let data = try await send(request)
         do {
             return try PedalCoding.decoder.decode(T.self, from: data)
         } catch {
@@ -79,8 +81,11 @@ struct PedalClient: Sendable {
 
     /// A command: `method` on `path` with a JSON body, answered with JSON (or nothing).
     @discardableResult
-    func send(_ method: String, _ path: String, body: JSONValue? = nil) async throws -> JSONValue? {
-        let data = try await send(try request(path, method: method, body: body.map { $0.data() }))
+    func send(_ method: String, _ path: String, body: JSONValue? = nil,
+              timeout: TimeInterval? = nil) async throws -> JSONValue? {
+        var request = try request(path, method: method, body: body.map { $0.data() })
+        if let timeout { request.timeoutInterval = timeout }
+        let data = try await send(request)
         return data.isEmpty ? nil : JSONValue.parse(data)
     }
 
@@ -158,7 +163,7 @@ struct PedalClient: Sendable {
         guard let http = response as? HTTPURLResponse else { throw PedalError.transport("not HTTP") }
         if http.statusCode == 401 { throw PedalError.unauthorized }
         guard (200..<300).contains(http.statusCode) else {
-            let said = (try? JSONDecoder().decode([String: String].self, from: data))?["error"]
+            let said = JSONValue.parse(data)?["error"]?.string
             throw PedalError.status(http.statusCode, said ?? "")
         }
         return data

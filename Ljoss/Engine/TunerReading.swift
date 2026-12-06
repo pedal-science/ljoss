@@ -63,12 +63,24 @@ struct TunerReading: Equatable, Sendable {
             reading.status = "The rig is not muted — the engine is running no tuner node"
             return reading
         }
+        return decoding(state: entry.state, muted: entry.state?["mute"]?.bool ?? true)
+    }
+
+    static func decodingPedal(_ response: JSONValue) -> TunerReading {
+        guard let state = response["tuner"], state["on"]?.bool == true else {
+            var reading = TunerReading(status: "The pedal tuner is off")
+            reading.available = true
+            return reading
+        }
+        return decoding(state: state["reading"], muted: state["muted"]?.bool ?? true)
+    }
+
+    private static func decoding(state: JSONValue?, muted: Bool) -> TunerReading {
         var reading = TunerReading()
         reading.available = true
         reading.running = true
-        let state = entry.state
         reading.valid = state?["valid"]?.bool ?? false
-        reading.muted = state?["mute"]?.bool ?? true
+        reading.muted = muted
         reading.levelDb = state?["level_db"]?.double
         reading.levelText = Self.dbText(reading.levelDb ?? -120)
         reading.a4Text = "A4 = " + Self.numberText(state?["a4"]?.double ?? 440, decimals: 0) + " Hz"

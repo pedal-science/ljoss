@@ -1,5 +1,58 @@
 import Foundation
 
+func testGuardedParameterMotion() {
+    var motion = LiveParameterEdits()
+    let token = UUID()
+    let now = ContinuousClock.now
+    let permit = LiveParameterEdits.Permit(number: 42, load: "run:3", deadline: now + .milliseconds(250))
+    var edit = ParamEdit(chain: "main", target: .element("amp"), param: "bass", value: 1, type: "tone")
+    func controls() -> [LiveParameterEdits.Control] { [.init(edit: edit, node: "amp-tone")] }
+    motion.begin(token)
+    motion.enqueue(controls(), value: 1, token: token, permit: permit)
+    edit.value = 2
+    motion.enqueue(controls(), value: 2, token: token, permit: permit)
+    guard let request = motion.take(run: "run", connection: 2, now: now) else {
+        check(false, "guarded motion: the newest sample is queued")
+        return
+    }
+    check(request.begin && request.sample.number == 2 && request.sample.controls.first?.edit.value == 2,
+          "guarded motion: coalesced first samples keep the original gesture start")
+    let wire = (try? EngineCoding.encoder.encode(request.patch)).flatMap(JSONValue.parse)
+    check(wire?["if_load"]?.string == "run:3" && wire?["live"]?["permit"]?.int == 42,
+          "guarded motion: the captured permit and load are sent on the wire")
+    motion.finish(request, confirmedAt: 14, rejected: false)
+    motion.observe(13)
+    check(motion.preview(for: token) == 2, "guarded motion: preview survives until its confirmed revision")
+    motion.observe(14)
+    check(motion.preview(for: token) == nil, "guarded motion: the confirmed revision ends the preview")
+
+    motion.enqueue(controls(), value: 3, token: token, permit: permit)
+    motion.takeOver(EngineParamValue(chain: "main", node: "amp-tone", param: "bass", value: .number(-3),
+                                    origin: EngineOrigin()))
+    motion.enqueue(controls(), value: 4, token: token, permit: permit)
+    check(!motion.hasWaiting && motion.preview(for: token) == nil,
+          "guarded motion: physical movement discards queued and later samples of the interrupted gesture")
+    motion.begin(token)
+    motion.enqueue(controls(), value: 4, token: token, permit: permit)
+    check(motion.take(run: "run", connection: 2, now: permit.deadline) == nil,
+          "guarded motion: an expired queued sample does not use a later permit")
+    motion.begin(token)
+    var other = edit
+    other.param = "treble"
+    let batch = controls() + [.init(edit: other, node: "amp-tone")]
+    motion.enqueue(batch, value: 5, token: token, permit: permit)
+    let outstanding = motion.take(run: "run", connection: 2, now: now)
+    check(outstanding?.patch.ops.count == 2, "guarded motion: send both controls in one batch")
+    motion.enqueue(batch, value: 6, token: token, permit: permit)
+    motion.takeOver(EngineParamValue(chain: "main", node: "amp-tone", param: "treble", value: .number(3),
+                                    origin: EngineOrigin()))
+    check(!motion.hasWaiting && motion.preview(for: token) == nil,
+          "guarded motion: taking over one member interrupts the entire gesture")
+    motion.suspend()
+    check(outstanding != nil && motion.inFlight?.number == outstanding?.number && !motion.hasGesture(token),
+          "guarded motion: a suspended session keeps the request identity for lookup and discards the gesture")
+}
+
 // Assertions for deciding how an edit reaches the engine.
 //
 // The rule being protected: a change is streamed as ramps only when the engine will
